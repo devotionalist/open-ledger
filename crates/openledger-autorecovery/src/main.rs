@@ -18,6 +18,7 @@ mod metrics;
 
 use metrics::ArMetrics;
 
+/// CLI flags for the colocated AutoRecovery sidecar.
 #[derive(Debug, Parser)]
 #[command(name = "openledger-autorecovery")]
 #[command(about = "BookKeeper-style AutoRecovery sidecar for open-ledger")]

@@ -27,7 +27,7 @@ impl Quorum {
     /// Single-replica quorum used by M0/M1.
     pub const ONE: Self = Self { e: 1, qw: 1, qa: 1 };
 
-    /// Validate E ≥ Qw ≥ Qa ≥ 1.
+    /// Check `E ≥ Qw ≥ Qa ≥ 1`; returns a static reason on failure.
     pub fn validate(self) -> Result<(), &'static str> {
         if self.e == 0 || self.qw == 0 || self.qa == 0 {
             return Err("E/Qw/Qa must be >= 1");
@@ -79,7 +79,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Build an entry.
+    /// Construct an [`Entry`] from ids, LAC hint, and payload.
     pub fn new(ledger_id: LedgerId, entry_id: EntryId, lac: i64, payload: impl Into<Bytes>) -> Self {
         Self {
             ledger_id,

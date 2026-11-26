@@ -1,3 +1,5 @@
+//! Compile bookie client stubs and OpenKV Gateway (`KV` + `DS`) protos for this crate.
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bookie = "../../proto/bookie/v1/bookie.proto";
     println!("cargo:rerun-if-changed={bookie}");

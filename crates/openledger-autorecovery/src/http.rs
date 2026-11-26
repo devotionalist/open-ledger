@@ -13,15 +13,18 @@ use tracing::info;
 
 use crate::metrics::ArMetrics;
 
+/// Shared axum state for the AR HTTP admin routes.
 #[derive(Clone)]
 struct AppState {
     bookie_id: String,
     metrics: Arc<ArMetrics>,
 }
 
+/// JSON body for `GET /api/v1/status`.
 #[derive(Serialize)]
 struct StatusJson {
     bookie_id: String,
+    /// Whether this process currently holds Auditor leadership.
     auditor_leader: bool,
 }
 

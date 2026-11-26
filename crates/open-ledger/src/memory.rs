@@ -9,20 +9,28 @@ use crate::error::{Error, Result};
 use crate::store::LedgerStore;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, LedgerState, Quorum};
 
+/// Process-local ledger fragment state.
 struct LedgerMem {
+    /// Open / fenced / closed.
     state: LedgerState,
+    /// Next contiguous entry id expected by append.
     next_entry_id: EntryId,
+    /// Highest stored entry id, or `-1` if empty.
     last_entry_id: i64,
+    /// Stored entries keyed by id.
     entries: BTreeMap<EntryId, Entry>,
     #[allow(dead_code)]
+    /// Quorum captured at create (unused by memory path).
     quorum: Quorum,
     #[allow(dead_code)]
+    /// Ensemble captured at create (unused by memory path).
     ensemble: Ensemble,
 }
 
 /// Process-local bookie. Not durable across restart — tests / embed only.
 #[derive(Default)]
 pub struct MemoryBookie {
+    /// Ledgers keyed by id.
     inner: Mutex<BTreeMap<LedgerId, LedgerMem>>,
 }
 

@@ -28,6 +28,7 @@ struct GoogleRpcStatus {
     details: Vec<Any>,
 }
 
+/// Generated Bookie protobuf types (`openledger.bookie.v1`).
 pub mod pb {
     tonic::include_proto!("openledger.bookie.v1");
 }
@@ -48,6 +49,7 @@ impl BookieService {
     }
 }
 
+/// Map ledger [`Error`] to tonic [`Status`] with a packed `BookieError` detail.
 fn map_err(err: Error) -> Status {
     let (code, kind, ledger_id, entry_id, message) = match &err {
         Error::AlreadyExists(id) => (

@@ -80,9 +80,12 @@ pub fn rereplicate_task(
     Ok(changed && !ledger_still_missing(&meta, &task.missing_bookie))
 }
 
+/// Outcome of copying one fragment's entries onto the local bookie.
 #[derive(Debug, PartialEq, Eq)]
 enum CopyProgress {
+    /// Fragment copy finished for this pass (reached end bound, or stopped at first hole).
     Done,
+    /// Byte budget exhausted; stop before ensemble CAS.
     BudgetHit,
 }
 

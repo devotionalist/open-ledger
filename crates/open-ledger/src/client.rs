@@ -267,11 +267,15 @@ pub fn recover_ledger(
     )))
 }
 
+/// Outcome of one [`recover_once`] pass (fence/scan may run; CAS may be skipped).
 enum RecoverStep {
+    /// Ledger is [`MetaState::Closed`]; value is the sealed last entry id.
     Done(i64),
+    /// Caller should retry: CAS version race, or metadata not yet [`MetaState::InRecovery`].
     Retry,
 }
 
+/// Single recover attempt: fence, scan tail, CAS to [`MetaState::Closed`].
 fn recover_once(
     metas: &dyn LedgerMetaStore,
     bookies: &HashMap<BookieId, &dyn Bookie>,
@@ -323,6 +327,7 @@ fn recover_once(
     }
 }
 
+/// Fence ensemble members until every fragment has write-quorum coverage.
 fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<()> {
     let mut fenced = HashSet::new();
     let mut seen = HashSet::new();
@@ -351,6 +356,8 @@ fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta
     Ok(())
 }
 
+/// Max LAC among successful replies once at least `Qa` ensemble members answered
+/// (`Ok` or [`Error::NotFound`]); does not require `Qa` bookies to share that LAC.
 fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<i64> {
     let ensemble = &meta
         .fragments
@@ -383,6 +390,7 @@ fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Resul
     Ok(max_lac)
 }
 
+/// Forward-scan past `max_lac`, repairing each found entry until the first hole.
 fn scan_tail(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,
@@ -470,6 +478,7 @@ fn probe_entry(
     Ok(None)
 }
 
+/// Recovery-add `entry` to its write set until at least `Qa` acks.
 fn repair(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,

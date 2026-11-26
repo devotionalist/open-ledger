@@ -75,6 +75,7 @@ impl LedgerMeta {
     }
 }
 
+/// Require `ensemble.len() == E` with unique, non-empty bookie ids.
 pub(crate) fn validate_ensemble(ensemble: &[String], quorum: Quorum) -> Result<()> {
     if ensemble.len() != quorum.e as usize {
         return Err(Error::InvalidArgument(

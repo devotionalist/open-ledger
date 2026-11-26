@@ -18,6 +18,7 @@ use prometheus::{Encoder, IntGauge, Registry, TextEncoder};
 use serde::Serialize;
 use tracing::{info, warn};
 
+/// CLI flags for the cluster admin HTTP service.
 #[derive(Debug, Parser)]
 #[command(name = "openledger-admin")]
 struct Args {
@@ -46,33 +47,43 @@ struct Args {
     refresh_secs: u64,
 }
 
+/// Shared axum state: Prometheus gauges plus the last coordination snapshot.
 #[derive(Clone)]
 struct AppState {
     metrics: Arc<ClusterMetrics>,
     cache: Arc<Mutex<ClusterSnapshot>>,
 }
 
+/// Point-in-time view of alive bookies, ledger metas, and under-replicated tasks.
 #[derive(Clone, Serialize, Default)]
 struct ClusterSnapshot {
     bookies: Vec<BookieRow>,
+    /// Count of ledger metadata records in the coordination store.
     ledgers: usize,
     underreplicated: Vec<TaskRow>,
+    /// Unix seconds when this snapshot was last refreshed.
     refreshed_unix: i64,
 }
 
+/// One alive bookie from the coordination registry.
 #[derive(Clone, Serialize)]
 struct BookieRow {
     bookie_id: String,
+    /// Reachable gRPC address advertised by the bookie.
     address: String,
 }
 
+/// One under-replicated recovery task from the coordination queue.
 #[derive(Clone, Serialize)]
 struct TaskRow {
     ledger_id: u64,
+    /// Bookie id that is missing from the ensemble.
     missing_bookie: String,
+    /// Earliest unix second the worker may start this task (lostBookieRecoveryDelay).
     not_before_unix: i64,
 }
 
+/// Prometheus gauges derived from periodic coordination-plane refreshes.
 struct ClusterMetrics {
     registry: Registry,
     alive_bookies: IntGauge,
@@ -82,6 +93,7 @@ struct ClusterMetrics {
 }
 
 impl ClusterMetrics {
+    /// Register cluster gauges on a dedicated Prometheus registry.
     fn new() -> prometheus::Result<Arc<Self>> {
         let registry = Registry::new();
         let alive_bookies = IntGauge::new(
@@ -117,6 +129,7 @@ impl ClusterMetrics {
         }))
     }
 
+    /// Push snapshot counts into the registered gauges.
     fn apply_snapshot(&self, snap: &ClusterSnapshot) {
         self.alive_bookies.set(snap.bookies.len() as i64);
         self.ledger_metas.set(snap.ledgers as i64);
@@ -130,6 +143,7 @@ impl ClusterMetrics {
         self.waiting_not_before.set(waiting as i64);
     }
 
+    /// Encode Prometheus text exposition.
     fn encode(&self) -> Result<String, prometheus::Error> {
         let mut buf = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;

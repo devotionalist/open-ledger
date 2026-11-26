@@ -18,13 +18,17 @@ const TAG_FENCE: u8 = 3;
 const TAG_LAC: u8 = 4;
 const TAG_DELETE: u8 = 5;
 
+/// Journal scan result: complete records plus optional torn-tail metadata.
 pub(crate) struct Scanned {
+    /// `(byte_offset, record)` pairs for every complete frame.
     pub records: Vec<(u64, Rec)>,
     /// Bytes that form complete records. A torn suffix starts here.
     pub good_len: u64,
+    /// `true` when a partial frame trails [`Self::good_len`].
     pub torn_tail: bool,
 }
 
+/// Encode one [`Rec`] as an `OLJ1` framed journal record.
 pub(crate) fn encode(rec: &Rec) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     match rec {
@@ -85,6 +89,7 @@ pub(crate) fn encode(rec: &Rec) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Scan `buf` for complete frames; bad magic on a full header is corruption.
 pub(crate) fn scan(buf: &[u8]) -> Result<Scanned> {
     let mut i = 0usize;
     let mut records = Vec::new();
@@ -125,6 +130,7 @@ pub(crate) fn scan(buf: &[u8]) -> Result<Scanned> {
     })
 }
 
+/// Decode a journal body (tag + fields); rejects unknown tags and trailing bytes.
 fn decode_body(body: &[u8]) -> Result<Rec> {
     if body.is_empty() {
         return Err(Error::Codec("empty journal body".into()));
@@ -166,6 +172,7 @@ fn decode_body(body: &[u8]) -> Result<Rec> {
     Ok(rec)
 }
 
+/// Cursor over a journal body for typed field reads.
 struct Reader<'a> {
     s: &'a [u8],
     i: usize,

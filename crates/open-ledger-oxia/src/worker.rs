@@ -318,9 +318,12 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
     }
 }
 
+/// Per-task copy counters reported to the observer on completion.
 #[derive(Debug, Default, Clone, Copy)]
 struct CopyStats {
+    /// Entries successfully recovery-added this task.
     entries: u64,
+    /// Payload bytes copied this task.
     bytes: u64,
 }
 

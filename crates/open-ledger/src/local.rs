@@ -22,27 +22,42 @@ use crate::error::{Error, Result};
 use crate::store::LedgerStore;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, LedgerState, Quorum};
 
+/// On-disk ledger metadata (`meta.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerMetaFile {
+    /// Ledger this file belongs to.
     ledger_id: LedgerId,
+    /// Replication parameters fixed at create.
     quorum: Quorum,
+    /// Bookies holding this fragment.
     ensemble: Ensemble,
+    /// Local open / fenced / closed state.
     state: LedgerState,
+    /// Next expected contiguous [`EntryId`] for append.
     next_entry_id: EntryId,
+    /// Highest stored entry id, or `-1` if empty.
     last_entry_id: i64,
 }
 
+/// Open ledger paths plus cached [`LedgerMetaFile`].
 struct LedgerHandle {
+    /// Cached metadata mirrored to `meta.json`.
     meta: LedgerMetaFile,
+    /// Append-only entry log path.
     entries_path: PathBuf,
+    /// JSON metadata path.
     meta_path: PathBuf,
 }
 
 /// Single-node bookie with durable Journal.
 pub struct LocalBookie {
+    /// Bookie data directory root.
     root: PathBuf,
+    /// Identity written to `bookie_id` on open.
     bookie_id: BookieId,
+    /// Append-only WAL; fsynced on each append.
     journal: Mutex<File>,
+    /// In-memory index of loaded ledger handles (open, fenced, or closed).
     ledgers: Mutex<std::collections::HashMap<LedgerId, LedgerHandle>>,
 }
 
@@ -100,6 +115,7 @@ impl LocalBookie {
         Ok(())
     }
 
+    /// Load every `ledgers/{id}/meta.json` into the in-memory map.
     fn load_existing(&mut self) -> Result<()> {
         let ledgers_dir = self.root.join("ledgers");
         for ent in fs::read_dir(&ledgers_dir)? {
@@ -131,6 +147,7 @@ impl LocalBookie {
         Ok(())
     }
 
+    /// Atomically rewrite `meta.json` via a temp file rename.
     fn persist_meta(handle: &LedgerHandle) -> Result<()> {
         let raw =
             serde_json::to_string_pretty(&handle.meta).map_err(|e| Error::Codec(e.to_string()))?;
@@ -140,7 +157,7 @@ impl LocalBookie {
         Ok(())
     }
 
-    /// Journal record: magic + ledger_id + entry_id + lac + payload_len + payload
+    /// Append one WAL record (`OJNL` + ids + lac + payload) and `sync_all`.
     fn journal_append(&self, entry: &Entry) -> Result<()> {
         let mut j = self.journal.lock().expect("journal");
         let payload_len = entry.payload.len() as u32;
@@ -154,6 +171,7 @@ impl LocalBookie {
         Ok(())
     }
 
+    /// Append one length-prefixed entry to `entries.bin` and fsync.
     fn entries_append(path: &Path, entry: &Entry) -> Result<()> {
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         let payload_len = entry.payload.len() as u32;
@@ -165,6 +183,7 @@ impl LocalBookie {
         Ok(())
     }
 
+    /// Scan `entries.bin` from `from`, returning up to `max` entries.
     fn entries_read(path: &Path, ledger_id: LedgerId, from: EntryId, max: usize) -> Result<Vec<Entry>> {
         if !path.exists() {
             return Ok(Vec::new());

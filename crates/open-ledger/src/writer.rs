@@ -168,8 +168,8 @@ impl<'a> PipelineWriter<'a> {
 
     /// Assign an entry id, mark it pending, and send to the current write set.
     ///
-    /// Call [`confirm`] after the caller considers the append durable at Qa, or
-    /// [`abandon`] to drop a failed in-flight id from the pending set.
+    /// Call [`Self::confirm`] after the caller considers the append durable at Qa, or
+    /// [`Self::abandon`] to drop a failed in-flight id from the pending set.
     pub fn submit(&mut self, payload: Bytes) -> Result<EntryId> {
         if self.meta.state != crate::types::MetaState::Open {
             return Err(Error::InvalidArgument(

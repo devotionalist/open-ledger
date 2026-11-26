@@ -11,18 +11,31 @@
 
 #![deny(missing_docs)]
 
+/// Auditor: detect lost bookies and enqueue under-replicated tasks.
 pub mod auditor;
+/// Select Oxia or OpenKV as the coordination backend.
 pub mod backend;
+/// Coordination store abstraction (get/put/delete/range).
 pub mod coord;
+/// Auditor leader election via an ephemeral key.
 pub mod election;
+/// Blocking gRPC client for AutoRecovery bookie RPCs.
 pub mod grpc_bookie;
+/// Ledger metadata store over a [`CoordStore`].
 pub mod meta_store;
+/// Optional AutoRecovery observation hooks (metrics / tracing).
 pub mod observe;
+/// [`CoordStore`] bridge to OpenKV Gateway.
 pub mod openkv_bridge;
+/// [`CoordStore`] bridge to Oxia.
 pub mod oxia_bridge;
+/// Ephemeral bookie registry (alive bookies).
 pub mod registry;
+/// In-process rereplicate helpers (unit e2e / bookie-agnostic core).
 pub mod rereplicate;
+/// Under-replicated recovery task queue and locks.
 pub mod task;
+/// Replication worker: lock tasks, copy to local bookie, CAS ensemble.
 pub mod worker;
 
 pub use auditor::{Auditor, AuditorConfig};

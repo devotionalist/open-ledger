@@ -1,0 +1,49 @@
+---
+description: Standard comments and rustdoc for open-ledger
+alwaysApply: true
+---
+
+# Standard comments
+
+Comments and docs are **English** (same as `docs/` default). Prefer rustdoc over narrative `//` noise.
+
+## Required form
+
+- **Module / crate**: `//!` at the top — what this unit owns and its hard invariants.
+- **Public items**: `///` on every `pub` type, field, variant, fn, trait, and constant. Library crates keep `#![deny(missing_docs)]`.
+- **Private helpers**: comment only when the *why* / invariant / protocol edge is non-obvious.
+- Link types with `` [`Type`] `` / `` [`Type::method`] `` instead of restating names.
+
+```rust
+//! Journal (WAL) + ledger files for one bookie.
+//!
+//! Append returns Ok only after this replica's journal is fsynced.
+
+/// Highest entry id stored locally, or `-1`.
+pub fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> { /* ... */ }
+```
+
+## Do / don't
+
+| Do | Don't |
+|---|---|
+| State durability, fence, quorum, or CAS invariants | Narrate the next line (`// increment i`) |
+| Document error / edge behavior callers must handle | Paste design.md sections into every fn |
+| Keep comments true after edits; delete stale ones | Leave TODOs without owner/context |
+| One short sentence when enough; expand only for protocol | Banner comments, emoji, or Chinese in code comments |
+
+```rust
+// ❌ BAD — restates code
+// Get the ledger from the map
+let handle = g.get(&ledger_id)?;
+
+// ✅ GOOD — non-obvious contract
+// Re-check after journal: a concurrent fence may have won the race.
+match handle.meta.state { /* ... */ }
+```
+
+## Go / proto / scripts
+
+- Exported Go symbols: GoDoc sentence starting with the name (`// BookieAsync is …`).
+- Proto `//` comments stay English and describe wire semantics, not implementation.
+- Shell scripts: brief `#` headers for non-obvious failure modes only.

@@ -21,13 +21,18 @@ use crate::types::{Entry, EntryId, LedgerId};
 
 const ENTRIES_MAGIC: &[u8; 4] = b"OLE2";
 
+/// Serialized ledger sidecar written to `meta.json`.
 #[derive(Serialize, Deserialize)]
 struct DiskMeta {
+    /// Ledger master key used to authorize adds and fences.
     master_key: Vec<u8>,
+    /// Whether the ledger is fenced on this bookie.
     fenced: bool,
+    /// Explicit LAC override, or `-1` if unset.
     explicit_lac: i64,
 }
 
+/// Load every ledger directory under `root/ledgers` into a [`BookieState`].
 pub(crate) fn load_ledgers(root: &Path) -> Result<BookieState> {
     let mut state = BookieState::new();
     let dir = root.join("ledgers");
@@ -80,6 +85,7 @@ pub(crate) fn append_entry(root: &Path, ledger_id: LedgerId, entry: &Entry) -> R
     Ok(())
 }
 
+/// Delete `ledgers/{ledger_id}` if present.
 pub(crate) fn remove_ledger_dir(root: &Path, ledger_id: LedgerId) -> Result<()> {
     let dir = ledger_dir(root, ledger_id);
     if dir.exists() {
@@ -117,6 +123,7 @@ pub(crate) fn rebuild_ledgers(root: &Path, state: &BookieState) -> Result<()> {
     Ok(())
 }
 
+/// Read the journal replay checkpoint offset (`0` if missing).
 pub(crate) fn read_checkpoint(root: &Path) -> Result<u64> {
     let path = root.join("journal").join("checkpoint");
     if !path.exists() {
@@ -129,6 +136,7 @@ pub(crate) fn read_checkpoint(root: &Path) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+/// Atomically persist the journal replay checkpoint offset.
 pub(crate) fn write_checkpoint(root: &Path, offset: u64) -> Result<()> {
     atomic_write(
         &root.join("journal").join("checkpoint"),
@@ -136,6 +144,7 @@ pub(crate) fn write_checkpoint(root: &Path, offset: u64) -> Result<()> {
     )
 }
 
+/// Rewrite one ledger directory from the in-memory [`LedgerMem`] snapshot.
 fn rebuild_ledger(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<()> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
@@ -149,6 +158,7 @@ fn rebuild_ledger(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<(
     Ok(())
 }
 
+/// Atomically write `meta.json` for `led`.
 fn write_meta(dir: &Path, led: &LedgerMem) -> Result<()> {
     let meta = DiskMeta {
         master_key: led.master_key.clone(),
@@ -159,6 +169,7 @@ fn write_meta(dir: &Path, led: &LedgerMem) -> Result<()> {
     atomic_write(&dir.join("meta.json"), &raw)
 }
 
+/// Ensure `entries.bin` exists with the `OLE2` magic header.
 fn ensure_entries_header(path: &Path) -> Result<()> {
     if path.exists() {
         let len = fs::metadata(path)?.len();
@@ -179,6 +190,7 @@ fn ensure_entries_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Load one ledger directory into a [`LedgerMem`].
 fn load_one(dir: &Path, ledger_id: LedgerId) -> Result<LedgerMem> {
     let raw = fs::read_to_string(dir.join("meta.json"))?;
     let meta: DiskMeta = serde_json::from_str(&raw).map_err(|e| Error::Codec(e.to_string()))?;
@@ -196,6 +208,7 @@ fn load_one(dir: &Path, ledger_id: LedgerId) -> Result<LedgerMem> {
     })
 }
 
+/// Load entries, truncating a torn tail if the scan reports one.
 fn load_entries_file(
     ledger_id: LedgerId,
     path: &Path,
@@ -211,11 +224,15 @@ fn load_entries_file(
     decode_entries(ledger_id, &buf)
 }
 
+/// Result of scanning `entries.bin` for complete records.
 struct EntriesScan {
+    /// Byte length of complete records (including magic).
     good_len: u64,
+    /// `true` when a partial record trails `good_len`.
     torn_tail: bool,
 }
 
+/// Scan for complete OLE2 records; bad magic is a hard error.
 fn scan_entries(ledger_id: LedgerId, buf: &[u8]) -> Result<EntriesScan> {
     if buf.is_empty() {
         return Ok(EntriesScan {
@@ -259,6 +276,7 @@ fn scan_entries(ledger_id: LedgerId, buf: &[u8]) -> Result<EntriesScan> {
     })
 }
 
+/// Encode one entry record (`entry_id` + `lac` + len + payload).
 fn encode_entry_record(entry: &Entry) -> Result<Vec<u8>> {
     let n = u32::try_from(entry.payload.len())
         .map_err(|_| Error::InvalidArgument("entry too large".into()))?;
@@ -270,6 +288,7 @@ fn encode_entry_record(entry: &Entry) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Decode a complete OLE2 buffer; later records for the same id win.
 fn decode_entries(
     ledger_id: LedgerId,
     buf: &[u8],
@@ -302,10 +321,12 @@ fn decode_entries(
     Ok(out)
 }
 
+/// Path of `root/ledgers/{ledger_id}`.
 fn ledger_dir(root: &Path, ledger_id: LedgerId) -> PathBuf {
     root.join("ledgers").join(ledger_id.to_string())
 }
 
+/// Write via temp file + rename, then fsync the parent directory.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     {

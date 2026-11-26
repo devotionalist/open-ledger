@@ -80,6 +80,7 @@ impl<C: CoordStore + ?Sized> CoordStore for Arc<C> {
     }
 }
 
+/// Process-local KV: `map` holds `(value, version, ephemeral)`; `next_version` allocates CAS ids.
 #[derive(Debug, Default)]
 struct MemoryInner {
     map: BTreeMap<String, (Vec<u8>, i64, bool)>,

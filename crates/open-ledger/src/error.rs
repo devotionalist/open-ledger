@@ -1,8 +1,8 @@
-//! Errors for LedgerStore operations.
+//! Crate-wide errors for Bookie, LedgerStore, metadata, and client paths.
 
 use thiserror::Error;
 
-/// Result alias.
+/// Convenience alias for ledger operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// LedgerStore / Bookie errors.

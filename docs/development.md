@@ -33,7 +33,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- Public APIs keep `#![deny(missing_docs)]`.
+- Public APIs keep `#![deny(missing_docs)]`. Comments/docs are English; see `.cursor/rules/standard-comments.mdc`.
 - `OpenOptions::create(true)` must set `.truncate(false)` explicitly (or document intentional truncate).
 - Prefer `match` on error variants over `unwrap_err()` that depends on `Debug`.
 - Do not `git init` / commit / push unless the user asks.

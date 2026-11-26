@@ -34,7 +34,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- 公共 API 保持 `#![deny(missing_docs)]`。
+- 公共 API 保持 `#![deny(missing_docs)]`。注释/文档用英文；规范见 `.cursor/rules/standard-comments.mdc`。
 - `OpenOptions::create(true)` 必须显式 `.truncate(false)`（或真要截断时写明）。
 - 不要为「看起来更干净」引入 `unwrap_err()` 依赖 `Debug`；用 `match` 对错误变体。
 - 不擅自 `git init` / commit / push；用户明确要求再提交。

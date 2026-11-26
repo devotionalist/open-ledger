@@ -14,6 +14,7 @@ use tracing::{error, info};
 
 use crate::coord::{CoordStore, KvRecord, PutExpect};
 
+/// Generated OpenKV Gateway gRPC types.
 mod pb {
     tonic::include_proto!("kv.v1");
 }
@@ -24,11 +25,14 @@ use pb::{
     DeleteRequest, GetRequest, PutRequest, SAddRequest, SMembersRequest, SRemRequest,
 };
 
+/// Request forwarded to the OpenKV bridge thread.
 enum Req {
+    /// Point get.
     Get {
         key: String,
         resp: SyncSender<open_ledger::Result<KvRecord>>,
     },
+    /// Conditional / ephemeral put.
     Put {
         key: String,
         value: Vec<u8>,
@@ -36,11 +40,13 @@ enum Req {
         ephemeral: bool,
         resp: SyncSender<open_ledger::Result<i64>>,
     },
+    /// Conditional delete.
     Delete {
         key: String,
         expect: Option<i64>,
         resp: SyncSender<open_ledger::Result<()>>,
     },
+    /// Listing via DS Set index + point gets.
     RangeScan {
         min: String,
         max: String,

@@ -23,6 +23,7 @@ mod grpc;
 use grpc::pb::bookie_server::BookieServer;
 use grpc::BookieService;
 
+/// CLI flags for openledgerd (data dir, identity, listen, shutdown, smoke).
 #[derive(Debug, Parser)]
 #[command(name = "openledgerd", about = "open-ledger bookie daemon")]
 struct Args {
@@ -122,6 +123,7 @@ async fn main() -> open_ledger::Result<()> {
     Ok(())
 }
 
+/// Block until SIGINT or (on Unix) SIGTERM.
 async fn wait_shutdown_signal() {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
