@@ -4,6 +4,8 @@
 //! receive schedules `spawn_blocking` journal work; the reaction future finishes
 //! the RPC — equivalent discipline to OpenKV's CallbackService + WorkPool.
 //!
+//! Also serves HTTP admin / metrics on `--http` (`/`, `/metrics`, `/ready`, `/live`).
+//!
 //! Graceful shutdown: SIGTERM / SIGINT → stop accept → drain in-flight RPCs
 //! (up to `--shutdown-grace-secs`) → journal flush → exit.
 
@@ -15,13 +17,16 @@ use std::time::Duration;
 use clap::Parser;
 use open_ledger::{EntriesBatch, JournalBatch, LedgerStore, LocalBookie, Quorum};
 use tonic::transport::Server;
-use tracing::{info, warn, Level};
-use tracing_subscriber::EnvFilter;
+use tracing::{info, warn};
 
 mod grpc;
+mod http;
+mod logging;
+mod metrics;
 
 use grpc::pb::bookie_server::BookieServer;
 use grpc::BookieService;
+use metrics::Metrics;
 
 /// CLI flags for openledgerd (data dir, identity, listen, shutdown, smoke).
 #[derive(Debug, Parser)]
@@ -38,6 +43,10 @@ struct Args {
     /// gRPC listen address (Callback/async service).
     #[arg(long, default_value = "0.0.0.0:3181")]
     listen: SocketAddr,
+
+    /// HTTP admin / metrics listen address (`/`, `/metrics`, `/ready`, `/live`).
+    #[arg(long, default_value = "0.0.0.0:3182")]
+    http: SocketAddr,
 
     /// After SIGTERM/SIGINT, seconds to drain in-flight RPCs before abort.
     #[arg(long, default_value_t = 25)]
@@ -62,18 +71,28 @@ struct Args {
     /// Optional smoke: create ledger 1 and append one entry then exit.
     #[arg(long, default_value_t = false)]
     smoke: bool,
+
+    /// Exit 0 when `{data_dir}/bookie_id` exists. Container readiness probe helper.
+    /// Does not open the journal.
+    #[arg(long, default_value_t = false)]
+    ready: bool,
 }
 
 #[tokio::main]
 async fn main() -> open_ledger::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_max_level(Level::INFO)
-        .init();
+    logging::init();
 
     let args = Args::parse();
+    if args.ready {
+        let id = std::fs::read_to_string(args.data_dir.join("bookie_id"))?;
+        if id.trim().is_empty() {
+            return Err(open_ledger::Error::InvalidArgument(
+                "empty bookie_id cookie".into(),
+            ));
+        }
+        return Ok(());
+    }
+
     info!(
         data_dir = %args.data_dir.display(),
         bookie_id = %args.bookie_id,
@@ -101,6 +120,9 @@ async fn main() -> open_ledger::Result<()> {
         journal_batch,
         entries_batch,
     )?);
+    let metrics = Metrics::new()
+        .map_err(|e| open_ledger::Error::InvalidArgument(format!("metrics registry: {e}")))?;
+    metrics.refresh_gauges(&bookie.admin_snapshot(0));
 
     if args.smoke {
         let ens = vec![args.bookie_id.clone()];
@@ -115,6 +137,16 @@ async fn main() -> open_ledger::Result<()> {
         bookie.flush()?;
         return Ok(());
     }
+
+    tokio::spawn({
+        let bookie = Arc::clone(&bookie);
+        let metrics = Arc::clone(&metrics);
+        async move {
+            if let Err(err) = http::serve(args.http, bookie, metrics).await {
+                tracing::error!(%err, "HTTP admin server exited");
+            }
+        }
+    });
 
     let grace = Duration::from_secs(args.shutdown_grace_secs);
 

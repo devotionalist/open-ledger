@@ -19,7 +19,7 @@ mod store;
 mod types;
 
 pub use error::{Error, Result};
-pub use local::{EntriesBatch, JournalBatch, LocalBookie};
+pub use local::{AdminSnapshot, EntriesBatch, JournalBatch, LedgerSummary, LocalBookie};
 pub use memory::MemoryBookie;
 pub use store::LedgerStore;
 pub use types::{

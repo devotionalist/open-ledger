@@ -252,6 +252,10 @@ impl GroupJournal {
     fn force_count(&self) -> u64 {
         self.force.lock().expect("journal force").force_count
     }
+
+    fn written_off(&self) -> u64 {
+        self.force.lock().expect("journal force").written_off
+    }
 }
 
 /// Shared force state for entries.bin group commit.
@@ -437,6 +441,36 @@ fn wait_commit_turn<'a>(
     g
 }
 
+/// Per-ledger row for admin / metrics snapshots.
+#[derive(Debug, Clone)]
+pub struct LedgerSummary {
+    /// Ledger id.
+    pub ledger_id: LedgerId,
+    /// Whether the ledger is fenced on this bookie.
+    pub fenced: bool,
+    /// Number of entries stored locally.
+    pub entry_count: usize,
+    /// Highest local entry id, or `-1`.
+    pub last_entry_id: i64,
+    /// Local last-add-confirmed view (`max(explicit, piggyback)`).
+    pub lac: i64,
+}
+
+/// Bookie-local admin snapshot (HTTP status / Prometheus gauges).
+#[derive(Debug, Clone)]
+pub struct AdminSnapshot {
+    /// This bookie's id.
+    pub bookie_id: BookieId,
+    /// Logical journal end offset (bytes written).
+    pub journal_len: u64,
+    /// Total ledgers present.
+    pub ledger_count: usize,
+    /// How many of those ledgers are fenced.
+    pub fenced_count: usize,
+    /// Optional truncated ledger list (`max_ledgers`).
+    pub ledgers: Vec<LedgerSummary>,
+}
+
 /// Single-node bookie with durable OLJ1 journal and group commit.
 pub struct LocalBookie {
     root: PathBuf,
@@ -548,6 +582,45 @@ impl LocalBookie {
     /// This bookie's id.
     pub fn bookie_id(&self) -> &str {
         &self.bookie_id
+    }
+
+    /// Data directory root (journal + ledgers).
+    pub fn data_dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// Snapshot for HTTP admin / Prometheus gauges.
+    pub fn admin_snapshot(&self, max_ledgers: usize) -> AdminSnapshot {
+        let state = self.state.lock().expect("state");
+        let ledger_count = state.iter().count();
+        let fenced_count = state.iter().filter(|(_, l)| l.fenced).count();
+        let mut ledgers = Vec::new();
+        if max_ledgers > 0 {
+            for (id, led) in state.iter().take(max_ledgers) {
+                let last_entry_id = led.entries.keys().next_back().copied().map(|e| e as i64).unwrap_or(-1);
+                let piggy = led
+                    .entries
+                    .iter()
+                    .max_by_key(|(eid, _)| *eid)
+                    .map(|(_, e)| e.lac)
+                    .unwrap_or(-1);
+                let lac = led.explicit_lac.max(piggy);
+                ledgers.push(LedgerSummary {
+                    ledger_id: *id,
+                    fenced: led.fenced,
+                    entry_count: led.entries.len(),
+                    last_entry_id,
+                    lac,
+                });
+            }
+        }
+        AdminSnapshot {
+            bookie_id: self.bookie_id.clone(),
+            journal_len: self.journal.written_off(),
+            ledger_count,
+            fenced_count,
+            ledgers,
+        }
     }
 
     /// Whether the ledger is fenced on this bookie.

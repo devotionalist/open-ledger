@@ -138,55 +138,90 @@ ADDR_CSV=$(IFS=,; echo "${ADDRS[*]}")
 ID_CSV=$(IFS=,; echo "${IDS[*]}")
 
 TRAFFIC_LOG="${ROOT}/target/traffic-c06.log"
+TRAFFIC_BIN="${ROOT}/target/ol-traffic"
 mkdir -p "$(dirname "$TRAFFIC_LOG")"
-log "=== start Go traffic E=${BOOKIE_COUNT}/Qw=3/Qa=2 duration=${TRAFFIC_DURATION} ==="
+log "=== build Go traffic binary ==="
 (
   cd "$GO_CLIENT"
-  go run ./cmd/traffic \
-    --addrs="$ADDR_CSV" \
-    --ids="$ID_CSV" \
-    --e="$BOOKIE_COUNT" --qw=3 --qa=2 \
-    --duration="$TRAFFIC_DURATION" \
-    --report=2s \
-    --retry=300ms
-) >"$TRAFFIC_LOG" 2>&1 &
+  go build -o "$TRAFFIC_BIN" ./cmd/traffic
+)
+
+# Latest counter from traffic log; empty/missing → 0 (pipeline must not skip default).
+stat_latest() {
+  local key=$1
+  local v
+  v=$(grep -E "${key}=" "$TRAFFIC_LOG" 2>/dev/null | tail -1 | sed -n "s/.*${key}=\\([0-9]*\\).*/\\1/p" || true)
+  if [[ -z "$v" ]]; then
+    echo 0
+  else
+    echo "$v"
+  fi
+}
+
+wait_traffic_progress() {
+  local deadline=$((SECONDS + 90))
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$TRAFFIC_PID" 2>/dev/null; then
+      return 1
+    fi
+    if (( $(stat_latest writes_ok) > 0 && $(stat_latest reads_ok) > 0 )); then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+log "=== start Go traffic E=${BOOKIE_COUNT}/Qw=3/Qa=2 duration=${TRAFFIC_DURATION} ==="
+: >"$TRAFFIC_LOG"
+"$TRAFFIC_BIN" \
+  --addrs="$ADDR_CSV" \
+  --ids="$ID_CSV" \
+  --e="$BOOKIE_COUNT" --qw=3 --qa=2 \
+  --duration="$TRAFFIC_DURATION" \
+  --report=2s \
+  --retry=300ms \
+  >"$TRAFFIC_LOG" 2>&1 &
 TRAFFIC_PID=$!
 
-sleep 5
-if ! kill -0 "$TRAFFIC_PID" 2>/dev/null; then
-  bad "traffic exited early"
+if ! wait_traffic_progress; then
+  bad "traffic did not produce R/W before fault injection"
   cat "$TRAFFIC_LOG" || true
   exit 1
 fi
-ok "traffic running (pid=$TRAFFIC_PID)"
+ok "traffic R/W live (writes_ok=$(stat_latest writes_ok) reads_ok=$(stat_latest reads_ok))"
 
-writes_before=$(grep -E 'writes_ok=' "$TRAFFIC_LOG" | tail -1 | sed -n 's/.*writes_ok=\([0-9]*\).*/\1/p' || echo 0)
-log "=== C06a delete bookie-0 ==="
+writes_before=$(stat_latest writes_ok)
+reads_before=$(stat_latest reads_ok)
+log "=== C06a delete bookie-0 (under R/W traffic) ==="
 kubectl -n "$NS" delete pod bookie-0 --wait=true
 wait_sts
 ready_pod bookie-0 && ok "bookie-0 Ready after delete" || bad "bookie-0 not Ready"
 start_pf bookie-0 "${PORTS[0]}" 0 || bad "rebind port-forward bookie-0"
 sleep 8
-writes_mid=$(grep -E 'writes_ok=' "$TRAFFIC_LOG" | tail -1 | sed -n 's/.*writes_ok=\([0-9]*\).*/\1/p' || echo 0)
-if [[ "${writes_mid:-0}" -gt "${writes_before:-0}" ]]; then
-  ok "writes advanced during/after bookie-0 fault (${writes_before} -> ${writes_mid})"
+writes_mid=$(stat_latest writes_ok)
+reads_mid=$(stat_latest reads_ok)
+if [[ "$writes_mid" -gt "$writes_before" && "$reads_mid" -gt "$reads_before" ]]; then
+  ok "R/W advanced during/after bookie-0 fault (w ${writes_before}->${writes_mid}, r ${reads_before}->${reads_mid})"
 else
-  bad "writes stalled around bookie-0 fault (${writes_before} -> ${writes_mid})"
+  bad "R/W stalled around bookie-0 fault (w ${writes_before}->${writes_mid}, r ${reads_before}->${reads_mid})"
 fi
 
-log "=== C06b delete bookie-$((BOOKIE_COUNT - 1)) ==="
+log "=== C06b delete bookie-$((BOOKIE_COUNT - 1)) (under R/W traffic) ==="
 writes_before2=$writes_mid
+reads_before2=$reads_mid
 last=$((BOOKIE_COUNT - 1))
 kubectl -n "$NS" delete pod "bookie-${last}" --wait=true
 wait_sts
 ready_pod "bookie-${last}" && ok "bookie-${last} Ready after delete" || bad "bookie-${last} not Ready"
 start_pf "bookie-${last}" "${PORTS[$last]}" "$last" || bad "rebind port-forward bookie-${last}"
 sleep 8
-writes_end=$(grep -E 'writes_ok=' "$TRAFFIC_LOG" | tail -1 | sed -n 's/.*writes_ok=\([0-9]*\).*/\1/p' || echo 0)
-if [[ "${writes_end:-0}" -gt "${writes_before2:-0}" ]]; then
-  ok "writes advanced during/after bookie-${last} fault (${writes_before2} -> ${writes_end})"
+writes_end=$(stat_latest writes_ok)
+reads_end=$(stat_latest reads_ok)
+if [[ "$writes_end" -gt "$writes_before2" && "$reads_end" -gt "$reads_before2" ]]; then
+  ok "R/W advanced during/after bookie-${last} fault (w ${writes_before2}->${writes_end}, r ${reads_before2}->${reads_end})"
 else
-  bad "writes stalled around bookie-${last} fault (${writes_before2} -> ${writes_end})"
+  bad "R/W stalled around bookie-${last} fault (w ${writes_before2}->${writes_end}, r ${reads_before2}->${reads_end})"
 fi
 
 log "=== wait for traffic exit ==="
@@ -204,12 +239,15 @@ else
   bad "traffic exit code ${traffic_rc}"
 fi
 
-final_ok=$(grep -E '^.*done writes_ok=' "$TRAFFIC_LOG" | tail -1 | sed -n 's/.*writes_ok=\([0-9]*\).*/\1/p' || true)
-final_read=$(grep -E '^.*done writes_ok=' "$TRAFFIC_LOG" | tail -1 | sed -n 's/.*reads_ok=\([0-9]*\).*/\1/p' || true)
-if [[ "${final_ok:-0}" -gt 0 && "${final_read:-0}" -gt 0 ]]; then
+final_line=$(grep -E 'done writes_ok=' "$TRAFFIC_LOG" | tail -1 || true)
+final_ok=$(printf '%s' "$final_line" | sed -n 's/.*writes_ok=\([0-9]*\).*/\1/p')
+final_read=$(printf '%s' "$final_line" | sed -n 's/.*reads_ok=\([0-9]*\).*/\1/p')
+final_ok=${final_ok:-0}
+final_read=${final_read:-0}
+if [[ "$final_ok" -gt 0 && "$final_read" -gt 0 ]]; then
   ok "final writes_ok=${final_ok} reads_ok=${final_read}"
 else
-  bad "final counters writes_ok=${final_ok:-?} reads_ok=${final_read:-?}"
+  bad "final counters writes_ok=${final_ok} reads_ok=${final_read}"
 fi
 
 log "=== summary pass=${pass} fail=${fail} ==="
