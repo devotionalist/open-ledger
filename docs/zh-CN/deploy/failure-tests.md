@@ -2,34 +2,31 @@
 
 [English](../../deploy/failure-tests.md) | [中文](./failure-tests.md)
 
+对齐 [design.md §7](../design.md#7-故障)。**用例分类**（Host / 故障 / 可用性 / 可恢复性 / 性能）见 [test-taxonomy.md](./test-taxonomy.md)。
 
-对齐 [design.md §7](../design.md#7-故障)。覆盖 journal 耐久、E/Qw/Qa recover、以及 k8s 进程故障下的持续写。
+## 0. 规则
 
-## 0. 快速执行
+1. **集群用例一律先跑持续 Go append+read** 再注障（共用 `scripts/lib/k8s-traffic.sh`）。仅当注入超过仲裁（`>=Qw`）或 meta 全挂时允许预期停顿，之后必须愈合且 R/W 恢复。
+2. Host `U*` / `S*` 不要求集群流量。
+3. 默认 quorum：`E=8,Qw=3,Qa=2`（`BOOKIE_COUNT=`）。前置：[local-k8s.md](./local-k8s.md)；Go 客户端 `open-ledger-client-go`（`GO_CLIENT=`）。
+
+## 0.1 快速执行
 
 ```bash
-# 主机：语义与 journal
+# Host
 cargo test --workspace
+./scripts/k8s-smoke.sh          # S01–S03（若已提供）
 
-# 已部署的 Colima k3s（namespace open-ledger）
+# Cluster（均带 R/W）
 ./scripts/k8s-fault.sh
-
-# Go client 持续读写 + 杀 bookie（C06）
 ./scripts/k8s-traffic-fault.sh
-
-# Go client E/Qw/Qa recover 生产矩阵（R01–R06 + 既有 integration）
-./scripts/k8s-recover-fault.sh
-
-# 集群 netem / iptables（C07 delay + C12 partition）
 ./scripts/k8s-netem-fault.sh
-
-# 集群 gRPC AutoRecovery（M3：Auditor enqueue → Worker recoveryAdd）
+./scripts/k8s-recover-fault.sh
+./scripts/k8s-recoverability.sh # RC*（若已提供）
 ./scripts/k8s-ar-e2e.sh
+./scripts/k8s-avail-fault.sh    # A*（若已提供）
+./scripts/k8s-perf.sh           # P*（若已提供）
 ```
-
-前置：按 [local-k8s.md](./local-k8s.md) 把 `oxia-0` 与 `bookie-0`…`bookie-2`（含 sidecar）跑到 Ready。
-Go 客户端仓库：`open-ledger-client-go`（可用 `GO_CLIENT=` 覆盖路径）。
-默认 **8 bookie**，主 quorum `E=8,Qw=3,Qa=2`（可用 `BOOKIE_COUNT=` 覆盖）。
 
 ## 1. 单元矩阵（主机）
 
@@ -80,7 +77,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 | ID | 注入 | 验证 | 期望 |
 |---|---|---|---|
-| F01 | 无故障 | Oxia + 三 bookie Pod Ready（各 2/2）；`--ready` | baseline 过 |
+| F01 | 无故障 | Oxia + bookie Pod Ready（有 AR sidecar 为 `2/2`，否则 `1/1`）；`--ready` | baseline 过 |
 | F02 | `kubectl delete pod bookie-0` | STS 拉起后 Ready；`--ready`；节点 PVC 上 cookie=`bookie-0`、`journal/journal.log` 仍在 | 进程级耐久 |
 | F03 | `kubectl delete pod bookie-1` | 同 F02，id=`bookie-1` | 同上 |
 | F04 | 连续删两个 bookie Pod | 都回到 2/2 Ready | 无卡死 |
@@ -160,3 +157,4 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 | 20261109-154050 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ C06 @ E=8/Qw=3/Qa=2 | traffic 2964 ok；杀 bookie-0/7 写不中断 |
 | 20261109-162845 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ C07+C12 netem | delay 80ms + eth0 DROP；writes 不中断 |
 | 20261109-163815 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ M3 gRPC AR | bookie-0→bookie-4；5 entries recoveryAdd |
+| 20261203-151500 | 2026-12-03 | colima / k3s ×8（无 AR sidecar） | — | — | ✅ F01–F05；✅ C06；✅ R01–R06 + integration | 详情：[results-20261203.md](./results-20261203.md)。C07/C12/M3 未跑（AR 镜像阻塞） |

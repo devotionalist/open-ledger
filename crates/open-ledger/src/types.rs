@@ -65,6 +65,17 @@ pub enum LedgerState {
     Closed,
 }
 
+/// Authoritative ledger state in Metadata (not on the bookie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetaState {
+    /// Accepting adds from the current writer.
+    Open,
+    /// Fencing / tail recovery in progress.
+    InRecovery,
+    /// Sealed. `last_entry_id` is final.
+    Closed,
+}
+
 /// One durable log record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {

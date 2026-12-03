@@ -5,6 +5,5 @@ resources:
   - namespace.yaml
   - oxia.yaml
   - bookie.yaml
-  # admin / openkv overlay deferred until images rebuild against current API
-  # - admin.yaml
-  # - openkv-gateway-svc.yaml
+  - admin.yaml
+  - openkv-gateway-svc.yaml

@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Convenience alias for ledger operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// LedgerStore / Bookie errors.
+/// LedgerStore / Bookie / metadata errors.
 #[derive(Debug, Error)]
 pub enum Error {
     /// Ledger already exists on this bookie.
@@ -46,7 +46,7 @@ pub enum Error {
         entry_id: u64,
     },
 
-    /// Entry id not the expected next id (gap / duplicate) — memory / contiguous paths.
+    /// Entry id not the expected next id (gap / duplicate) — contiguous paths.
     #[error("ledger {ledger_id}: bad entry id {got}, expected {expected}")]
     BadEntryId {
         /// Ledger id.
@@ -56,6 +56,18 @@ pub enum Error {
         /// Received entry id.
         got: u64,
     },
+
+    /// Metadata compare-and-swap lost the race.
+    #[error("ledger {0} metadata version conflict")]
+    VersionConflict(u64),
+
+    /// Metadata update was rejected (closed tail mismatch or divergent create).
+    #[error("metadata conflict: {0}")]
+    MetaConflict(String),
+
+    /// Quorum coverage or ack quorum was not reached.
+    #[error("not enough bookies for quorum")]
+    NotEnoughBookies,
 
     /// Invalid quorum or ensemble.
     #[error("invalid argument: {0}")]

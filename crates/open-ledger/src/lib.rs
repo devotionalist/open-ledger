@@ -9,19 +9,32 @@
 
 #![deny(missing_docs)]
 
+mod client;
 mod disk;
+mod distribution;
 mod error;
 mod journal;
+pub mod keys;
 mod local;
 mod memory;
+mod meta;
 mod state;
 mod store;
 mod types;
+mod writer;
 
+pub use client::{
+    advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
+    create_open_ledger, read_entry_quorum, recover_ledger,
+};
+pub use distribution::{fragment_for, write_quorum_covered, write_set};
 pub use error::{Error, Result};
 pub use local::{AdminSnapshot, EntriesBatch, JournalBatch, LedgerSummary, LocalBookie};
 pub use memory::MemoryBookie;
-pub use store::LedgerStore;
+pub use meta::{LedgerMeta, LedgerMetaStore, MemoryMetaStore};
+pub use store::{Bookie, LedgerStore};
 pub use types::{
-    BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, LedgerState, Quorum, WriteQuorum,
+    BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, LedgerState, MetaState, Quorum,
+    WriteQuorum,
 };
+pub use writer::{LedgerWriter, PipelineWriter};

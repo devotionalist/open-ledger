@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Process-level fault tests against the local open-ledger StatefulSet.
+# Process-level fault tests (F01–F05) under continuous Go R/W traffic.
 set -euo pipefail
 
 NS="${NS:-open-ledger}"
 TIMEOUT="${TIMEOUT:-180s}"
 BOOKIE_COUNT="${BOOKIE_COUNT:-8}"
+TRAFFIC_DURATION="${TRAFFIC_DURATION:-180s}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lib/k8s-traffic.sh
+source "$ROOT/scripts/lib/k8s-traffic.sh"
+
 pass=0
 fail=0
 
 log() { printf '%s\n' "$*"; }
 ok() { pass=$((pass + 1)); log "PASS  $*"; }
 bad() { fail=$((fail + 1)); log "FAIL  $*"; }
+
+cleanup() { k8s_traffic_stop; }
+trap cleanup EXIT
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -43,6 +51,7 @@ journal_on_node() {
 
 need kubectl
 need colima
+k8s_traffic_build
 
 IDS=()
 for ((i = 0; i < BOOKIE_COUNT; i++)); do
@@ -64,7 +73,20 @@ else
   bad "F01 ready probe"
 fi
 
+TRAFFIC_LOG="$ROOT/target/traffic-f.log"
+log "=== start R/W traffic duration=${TRAFFIC_DURATION} ==="
+k8s_traffic_start "$TRAFFIC_DURATION"
+if k8s_traffic_wait_live; then
+  ok "F01 R/W live (w=$(k8s_traffic_stat writes_ok) r=$(k8s_traffic_stat reads_ok))"
+else
+  bad "F01 R/W did not start"
+  cat "$TRAFFIC_LOG" || true
+  exit 1
+fi
+
 log "=== F02 delete bookie-0 ==="
+w0=$(k8s_traffic_stat writes_ok)
+r0=$(k8s_traffic_stat reads_ok)
 kubectl -n "$NS" delete pod bookie-0 --wait=true
 wait_sts
 if ready_pod bookie-0; then
@@ -78,9 +100,13 @@ if [[ "$cookie" == "bookie-0" ]] && journal_on_node 0; then
 else
   bad "F02 node data bookie-0 cookie='${cookie}'"
 fi
+k8s_traffic_rebind 0 || bad "F02 rebind pf bookie-0"
+if k8s_traffic_assert_advanced "$w0" "$r0" "F02"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
 
 last=$((BOOKIE_COUNT - 1))
 log "=== F03 delete bookie-${last} ==="
+w0=$(k8s_traffic_stat writes_ok)
+r0=$(k8s_traffic_stat reads_ok)
 kubectl -n "$NS" delete pod "bookie-${last}" --wait=true
 wait_sts
 if ready_pod "bookie-${last}"; then
@@ -94,8 +120,12 @@ if [[ "$cookie" == "bookie-${last}" ]] && journal_on_node "$last"; then
 else
   bad "F03 node data bookie-${last} cookie='${cookie}'"
 fi
+k8s_traffic_rebind "$last" || bad "F03 rebind pf bookie-${last}"
+if k8s_traffic_assert_advanced "$w0" "$r0" "F03"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
 
 log "=== F04 delete bookie-0 and bookie-1 ==="
+w0=$(k8s_traffic_stat writes_ok)
+r0=$(k8s_traffic_stat reads_ok)
 kubectl -n "$NS" delete pod bookie-0 bookie-1 --wait=true
 wait_sts
 all_ok=1
@@ -110,6 +140,9 @@ if [[ "$all_ok" -eq 1 ]]; then
 else
   bad "F04 recovery"
 fi
+k8s_traffic_rebind 0 || bad "F04 rebind pf bookie-0"
+k8s_traffic_rebind 1 || bad "F04 rebind pf bookie-1"
+if k8s_traffic_assert_advanced "$w0" "$r0" "F04"; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
 
 log "=== F05 identity on PVC (sample 0,1,last) ==="
 c0=$(cookie_on_node 0 || true)

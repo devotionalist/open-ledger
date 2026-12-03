@@ -1,5 +1,5 @@
 # Bookie StatefulSet for a local k3s/colima cluster.
-# Each pod runs openledgerd (AutoRecovery sidecar deferred until AR image rebuilds).
+# Each pod runs openledgerd + openledger-autorecovery sidecar.
 # Disk comes from the local-path provisioner (hostPath underneath).
 apiVersion: v1
 kind: Service
@@ -23,6 +23,9 @@ spec:
     - name: http
       port: 3182
       targetPort: http
+    - name: ar-http
+      port: 3183
+      targetPort: ar-http
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -92,8 +95,50 @@ spec:
               memory: 64Mi
             limits:
               memory: 256Mi
-        # AutoRecovery sidecar omitted until openledger-autorecovery rebuilds
-        # against the current open-ledger API (oxia crate remembership).
+        - name: autorecovery
+          image: docker.io/library/openledger-autorecovery:local
+          imagePullPolicy: Never
+          args:
+            - --oxia=oxia.open-ledger.svc.cluster.local:6648
+            - --bookie-id=$(POD_NAME)
+            - --bookie-address=$(POD_NAME).bookie.open-ledger.svc.cluster.local:3181
+            - --local-bookie-addr=127.0.0.1:3181
+            - --http=0.0.0.0:3183
+            - --lost-bookie-delay-secs=15
+            - --open-ledger-grace-secs=5
+            - --worker-max-tasks-per-tick=4
+            - --worker-entry-interval-ms=0
+            - --worker-max-copy-bytes-per-tick=67108864
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: info
+            - name: RUST_LOG_FORMAT
+              value: json
+          ports:
+            - name: ar-http
+              containerPort: 3183
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: ar-http
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: ar-http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
   volumeClaimTemplates:
     - metadata:
         name: data

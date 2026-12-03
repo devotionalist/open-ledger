@@ -125,6 +125,27 @@ fn map_err(err: Error) -> Status {
             0,
             msg.clone(),
         ),
+        Error::VersionConflict(id) => (
+            tonic::Code::Aborted,
+            ErrKind::Conflict,
+            *id,
+            0,
+            err.to_string(),
+        ),
+        Error::MetaConflict(msg) => (
+            tonic::Code::Aborted,
+            ErrKind::Conflict,
+            0,
+            0,
+            msg.clone(),
+        ),
+        Error::NotEnoughBookies => (
+            tonic::Code::Unavailable,
+            ErrKind::Internal,
+            0,
+            0,
+            err.to_string(),
+        ),
         Error::Io(_) | Error::Codec(_) => (
             tonic::Code::Internal,
             ErrKind::Internal,

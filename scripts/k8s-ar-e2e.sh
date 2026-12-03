@@ -271,7 +271,9 @@ if ((replaced)); then
 fi
 
 log "=== wait ${TARGET} Ready after heal ==="
-kubectl -n "$NS" wait --for=condition=ready "pod/${TARGET}" --timeout=120s && ok "${TARGET} ready" || bad "${TARGET} not ready"
+# Partition can leave the old netns / probes wedged; recreate the Pod after clear.
+kubectl -n "$NS" delete pod "$TARGET" --grace-period=0 --force --wait=false 2>/dev/null || true
+kubectl -n "$NS" wait --for=condition=ready "pod/${TARGET}" --timeout=180s && ok "${TARGET} ready" || bad "${TARGET} not ready"
 
 rm -f "$META_FILE"
 log "=== summary pass=${pass} fail=${fail} ==="

@@ -87,7 +87,8 @@ kubectl -n open-ledger port-forward svc/openledger-admin 18080:8080
 
 ## 故障测试
 
-进程级杀 Pod / PVC 保留：[failure-tests.md](./failure-tests.md)，脚本 `./scripts/k8s-fault.sh`。
+分类：[test-taxonomy.md](./test-taxonomy.md)。矩阵：[failure-tests.md](./failure-tests.md)。  
+最近一批：[results-20261203.md](./results-20261203.md)。进程故障：`./scripts/k8s-fault.sh`。
 
 Go client 持续读写 + 杀 bookie（`E=Qw=3,Qa=2`）：
 

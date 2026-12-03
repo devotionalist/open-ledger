@@ -86,7 +86,8 @@ kubectl -n open-ledger port-forward svc/openledger-admin 18080:8080
 
 ## Fault tests
 
-Process-level Pod kill / PVC retention: [failure-tests.md](./failure-tests.md), script `./scripts/k8s-fault.sh`.
+Taxonomy: [test-taxonomy.md](./test-taxonomy.md). Matrix: [failure-tests.md](./failure-tests.md).  
+Latest batch: [results-20261203.md](./results-20261203.md). Process faults: `./scripts/k8s-fault.sh`.
 
 Go client continuous read/write + kill bookie (`E=Qw=3,Qa=2`):
 

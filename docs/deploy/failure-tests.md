@@ -2,33 +2,31 @@
 
 [English](./failure-tests.md) | [中文](../zh-CN/deploy/failure-tests.md)
 
-Aligned with [design.md §7](../design.md#7-failures). Covers journal durability, E/Qw/Qa recover, and continuous writes under k8s process faults.
+Aligned with [design.md §7](../design.md#7-failures). **Case taxonomy** (Host / Fault / Availability / Recoverability / Performance): [test-taxonomy.md](./test-taxonomy.md).
 
-## 0. Quick run
+## 0. Rules
+
+1. **Cluster cases always run under continuous Go append+read** before inject (shared `scripts/lib/k8s-traffic.sh`). Expected stall only when inject exceeds quorum (`>=Qw`) or total meta loss — then must heal and R/W resume.
+2. Host `U*` / `S*` do not require cluster traffic.
+3. Default quorum: `E=8,Qw=3,Qa=2` (`BOOKIE_COUNT=`). Prereq: [local-k8s.md](./local-k8s.md); Go client `open-ledger-client-go` (`GO_CLIENT=`).
+
+## 0.1 Quick run
 
 ```bash
-# Host: semantics and journal
+# Host
 cargo test --workspace
+./scripts/k8s-smoke.sh          # S01–S03 when present
 
-# Deployed Colima k3s (namespace open-ledger)
-./scripts/k8s-fault.sh
-
-# Go client continuous R/W + kill bookie (C06)
-./scripts/k8s-traffic-fault.sh
-
-# Go client E/Qw/Qa recover matrix (R01–R06 + existing integration)
-./scripts/k8s-recover-fault.sh
-
-# Cluster netem / iptables (C07 delay + C12 partition)
-./scripts/k8s-netem-fault.sh
-
-# Cluster gRPC AutoRecovery (M3: Auditor enqueue → Worker recoveryAdd)
-./scripts/k8s-ar-e2e.sh
+# Cluster (all under R/W traffic)
+./scripts/k8s-fault.sh          # F01–F05
+./scripts/k8s-traffic-fault.sh  # C06
+./scripts/k8s-netem-fault.sh    # C07 + C12
+./scripts/k8s-recover-fault.sh  # R01–R06
+./scripts/k8s-recoverability.sh # RC01–RC05 when present
+./scripts/k8s-ar-e2e.sh         # M3
+./scripts/k8s-avail-fault.sh    # A01–A06 when present
+./scripts/k8s-perf.sh           # P01–P04 when present
 ```
-
-Prereq: follow [local-k8s.md](./local-k8s.md) until `oxia-0` and bookie Pods (with sidecars) are Ready.  
-Go client repo: `open-ledger-client-go` (override with `GO_CLIENT=`).  
-Default **8 bookies**, primary quorum `E=8,Qw=3,Qa=2` (override with `BOOKIE_COUNT=`).
 
 ## 1. Unit matrix (host)
 
@@ -79,7 +77,7 @@ Script: [`scripts/k8s-fault.sh`](../../scripts/k8s-fault.sh). Namespace default 
 
 | ID | Inject | Verify | Expect |
 |---|---|---|---|
-| F01 | No fault | Oxia + bookie Pods Ready (2/2); `--ready` | Baseline passes |
+| F01 | No fault | Oxia + bookie Pods Ready (`2/2` with AR sidecar, else `1/1`); `--ready` | Baseline passes |
 | F02 | `kubectl delete pod bookie-0` | STS Ready; `--ready`; PVC cookie=`bookie-0`, `journal/journal.log` present | Process durability |
 | F03 | `kubectl delete pod bookie-1` | Same as F02, id=`bookie-1` | Same |
 | F04 | Delete two bookie Pods in a row | Both back to 2/2 Ready | No stuck rollout |
@@ -159,3 +157,4 @@ Unit counterpart: U18.
 | 20261109-154050 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ C06 @ E=8/Qw=3/Qa=2 | traffic 2964 ok; kill bookie-0/7 uninterrupted |
 | 20261109-162845 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ C07+C12 netem | delay 80ms + eth0 DROP; writes continue |
 | 20261109-163815 | 2026-11-09 | colima / k3s ×8 | — | — | ✅ M3 gRPC AR | bookie-0→bookie-4; 5 entries recoveryAdd |
+| 20261203-151500 | 2026-12-03 | colima / k3s ×8 (no AR sidecar) | — | — | ✅ F01–F05; ✅ C06; ✅ R01–R06 + integration | Detail: [results-20261203.md](./results-20261203.md). C07/C12/M3 skipped (AR image blocked) |

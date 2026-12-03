@@ -29,7 +29,7 @@ use crate::disk;
 use crate::error::{Error, Result};
 use crate::journal;
 use crate::state::{BookieState, Rec};
-use crate::store::LedgerStore;
+use crate::store::{Bookie, LedgerStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
 /// Default master key used by the [`LedgerStore`] bridge (smoke / in-process).
@@ -842,6 +842,75 @@ impl LocalBookie {
     #[cfg(test)]
     fn entries_force_count(&self) -> u64 {
         self.entries.force_count()
+    }
+}
+
+impl Bookie for LocalBookie {
+    fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+        LocalBookie::create_ledger(self, ledger_id, master_key)
+    }
+
+    fn add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<()> {
+        LocalBookie::add_entry(self, ledger_id, entry_id, lac, payload, master_key)
+    }
+
+    fn recovery_add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<()> {
+        LocalBookie::recovery_add_entry(self, ledger_id, entry_id, lac, payload, master_key)
+    }
+
+    fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+        LocalBookie::read_entry(self, ledger_id, entry_id)
+    }
+
+    fn read_entries(
+        &self,
+        ledger_id: LedgerId,
+        from_entry_id: EntryId,
+        max: usize,
+    ) -> Result<Vec<Entry>> {
+        LocalBookie::read_entries(self, ledger_id, from_entry_id, max)
+    }
+
+    fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+        LocalBookie::list_entries(self, ledger_id)
+    }
+
+    fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+        LocalBookie::fence_ledger(self, ledger_id, master_key)
+    }
+
+    fn set_explicit_lac(&self, ledger_id: LedgerId, lac: i64, master_key: &[u8]) -> Result<()> {
+        LocalBookie::set_explicit_lac(self, ledger_id, lac, master_key)
+    }
+
+    fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
+        LocalBookie::read_last_confirmed(self, ledger_id)
+    }
+
+    fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
+        LocalBookie::last_entry_id(self, ledger_id)
+    }
+
+    fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
+        LocalBookie::is_fenced(self, ledger_id)
+    }
+
+    fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+        LocalBookie::delete_ledger(self, ledger_id)
     }
 }
 
