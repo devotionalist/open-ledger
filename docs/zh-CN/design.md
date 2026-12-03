@@ -114,10 +114,11 @@ deleteLedger(ledgerId)
 ```text
 {data_dir}/
   bookie_id                         # cookie，必须与进程 bookie id 一致
-  journal/journal.log
-  journal/checkpoint                # u64 小端，ledger storage 已覆盖 [0, checkpoint)
+  journal/journal-{globalStart}.log # BookKeeper 风格分段（旧 journal.log → journal-0.log）
+  journal/checkpoint                # u64 小端全局偏移；ledger storage 已覆盖 [0, checkpoint)
   ledgers/{ledgerId}/meta.json      # master_key, fenced, explicit_lac
   ledgers/{ledgerId}/entries.bin    # 本机 entry 顺序追加日志，允许空洞
+  ledgers/{ledgerId}/index.bin      # OLI1：entryId → entries.bin offset（+ lac）
 ```
 
 Journal 记录（小端）：
@@ -140,18 +141,24 @@ body.tag:
 prepare（内存校验）
 → journal 追加 + group fsync
 → 有序应用到内存并写 ledger 目录：
-     create / fence / explicit LAC → 写 meta.json（必要时建空 entries.bin）
-     add → 向 entries.bin 追加一条记录（此时尚未 fsync）
+     create / fence / explicit LAC → 写 meta.json（必要时建空 entries.bin / index.bin）
+     add → 向 entries.bin 追加一条 OLE2，并向 index.bin 追加一条 OLI1（此时尚未 fsync）
      delete → 删目录
-→ add：entries.bin group fsync（脏文件）
+→ add：entries.bin + index.bin group fsync（脏 ledger）
 → 有序把 checkpoint 推进过该 journal 记录
 ```
 
-因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 之前崩溃，重启从旧 checkpoint 回放；add / fence / delete 的回放是幂等的。删掉 `ledgers/` 并把 checkpoint 置 0，只靠 journal 可以重建；打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin`（整理），热路径禁止这么做。
+因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 之前崩溃，重启从旧 checkpoint 回放；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin` 与 `index.bin`（整理），热路径禁止这么做。
+
+**Journal 轮转 + GC（BookKeeper 风格）：** 当活动段达到 `JournalBatch::max_segment_bytes`（默认 **64 MiB**；`0` 关闭）时，bookie 滚动新的 `journal-{globalTip}.log`。checkpoint 推进后，删除末端偏移 `<= checkpoint` 的已密封段。只丢已完全 checkpoint 的字节——它们已在 `ledgers/`。配置：`openledgerd --journal-max-segment-bytes`。
+
+因已 GC 的段前缀被丢弃，wipe `ledgers/` 再只靠剩余 journal 回放，无法重建只存在于已删段中的历史；该区间以 ledger 目录为准。
 
 Journal 与 `entries.bin` 各自做 **group commit**，参数**独立**：waiter 攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**）后一次 `sync_all`；每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
-`entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
+`entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
+
+`index.bin` 以 `OLI1` 开头，后面是定长 24 字节小端记录 `entryId u64 | offset u64 | lac i64`，`offset` 为对应 OLE2 记录在 `entries.bin` 中的字节偏移。同一 `entryId` 可出现多次，加载时 **后写覆盖**。索引缺失或损坏时，打开会扫描 `entries.bin` 并重建。**LocalBookie** 在耐久追加后只保留 offset（+ lac），读路径 seek，不在 RAM 中保留全部 payload；**MemoryBookie** 始终保留 payload，不使用索引。
 
 ## 6. Client
 

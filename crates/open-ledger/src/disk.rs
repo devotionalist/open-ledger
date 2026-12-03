@@ -5,21 +5,40 @@
 //! rewrite the whole file. The same `entryId` may appear more than once (LAC
 //! update); load keeps the last complete record. A torn tail is truncated.
 //!
+//! `index.bin` is a BookKeeper-style **OLI1** index: `entryId → offset` (+ lac).
+//! LocalBookie reads via seek; MemoryBookie does not use the index.
+//!
 //! After journal replay on open, `rebuild_ledgers` may rewrite `entries.bin`
-//! once so the file matches memory. That path is recovery, not the write path.
+//! and `index.bin` once so files match memory. That path is recovery, not the
+//! write path.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::state::{BookieState, LedgerMem};
+use crate::state::{BookieState, EntrySlot, LedgerMem};
 use crate::types::{Entry, EntryId, LedgerId};
 
 const ENTRIES_MAGIC: &[u8; 4] = b"OLE2";
+const INDEX_MAGIC: &[u8; 4] = b"OLI1";
+/// `entry_id u64` + `offset u64` + `lac i64`
+const INDEX_REC_LEN: usize = 24;
+
+/// Result of appending one entry: entries path to force and the OLE2 record offset.
+///
+/// `index.bin` is written in the same call; force uses [`sync_entries_and_index`]
+/// which syncs the sibling index beside `entries`.
+pub(crate) struct AppendPaths {
+    /// `entries.bin` path (force also syncs sibling `index.bin`).
+    pub entries: PathBuf,
+    /// Byte offset of the new OLE2 record in `entries.bin`.
+    pub offset: u64,
+}
 
 /// Serialized ledger sidecar written to `meta.json`.
 #[derive(Serialize, Deserialize)]
@@ -33,6 +52,8 @@ struct DiskMeta {
 }
 
 /// Load every ledger directory under `root/ledgers` into a [`BookieState`].
+///
+/// Loads index slots without payloads (LocalBookie seek reads).
 pub(crate) fn load_ledgers(root: &Path) -> Result<BookieState> {
     let mut state = BookieState::new();
     let dir = root.join("ledgers");
@@ -56,33 +77,61 @@ pub(crate) fn load_ledgers(root: &Path) -> Result<BookieState> {
     Ok(state)
 }
 
-/// Persist meta and create an empty append log if needed.
+/// Persist meta and create empty entries/index headers if needed.
 pub(crate) fn persist_meta(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<()> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
     write_meta(&dir, led)?;
     ensure_entries_header(&dir.join("entries.bin"))?;
+    ensure_index_header(&dir.join("index.bin"))?;
     Ok(())
 }
 
-/// Append one entry record without fsync. Returns the entries file path for later group force.
+/// Append one OLE2 entry and OLI1 index record without fsync.
 pub(crate) fn append_entry_write(
     root: &Path,
     ledger_id: LedgerId,
     entry: &Entry,
-) -> Result<PathBuf> {
+) -> Result<AppendPaths> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
-    let path = dir.join("entries.bin");
-    ensure_entries_header(&path)?;
-    let mut f = OpenOptions::new()
+    let entries_path = dir.join("entries.bin");
+    let index_path = dir.join("index.bin");
+    ensure_entries_header(&entries_path)?;
+    ensure_index_header(&index_path)?;
+
+    let mut entries = open_append(&entries_path)?;
+    // Offset of the new record = current end (after magic / prior records).
+    let offset = entries.seek(SeekFrom::End(0))?;
+    entries.write_all(&encode_entry_record(entry)?)?;
+
+    let mut index = open_append(&index_path)?;
+    index.write_all(&encode_index_record(entry.entry_id, offset, entry.lac))?;
+
+    Ok(AppendPaths {
+        entries: entries_path,
+        offset,
+    })
+}
+
+fn open_append(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .append(true)
-        .open(&path)?;
-    let rec = encode_entry_record(entry)?;
-    f.write_all(&rec)?;
-    Ok(path)
+        .open(path)?)
+}
+
+/// Sync `entries.bin` and sibling `index.bin`, plus parent directory.
+pub(crate) fn sync_entries_and_index(entries_path: &Path) -> Result<()> {
+    sync_file_and_parent(entries_path)?;
+    if let Some(parent) = entries_path.parent() {
+        let index = parent.join("index.bin");
+        if index.exists() {
+            File::open(&index)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 /// `sync_all` the file and its parent directory.
@@ -92,6 +141,26 @@ pub(crate) fn sync_file_and_parent(path: &Path) -> Result<()> {
         File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Read one OLE2 entry at `offset` in `entries.bin`.
+pub(crate) fn read_entry_at(root: &Path, ledger_id: LedgerId, offset: u64) -> Result<Entry> {
+    let path = ledger_dir(root, ledger_id).join("entries.bin");
+    let mut f = OpenOptions::new().read(true).open(&path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)?;
+    let entry_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let lac = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let n = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let mut payload = vec![0u8; n];
+    f.read_exact(&mut payload)?;
+    Ok(Entry::new(
+        ledger_id,
+        entry_id,
+        lac,
+        Bytes::from(payload),
+    ))
 }
 
 /// Delete `ledgers/{ledger_id}` if present.
@@ -132,6 +201,16 @@ pub(crate) fn rebuild_ledgers(root: &Path, state: &BookieState) -> Result<()> {
     Ok(())
 }
 
+/// After rebuild, rewrite in-memory slots to offset-only (drop payloads).
+pub(crate) fn reload_index_slots(root: &Path, state: &mut BookieState) -> Result<()> {
+    let ids: Vec<LedgerId> = state.iter().map(|(id, _)| *id).collect();
+    for id in ids {
+        let led = load_one(&ledger_dir(root, id), id)?;
+        state.insert_loaded(id, led);
+    }
+    Ok(())
+}
+
 /// Read the journal replay checkpoint offset (`0` if missing).
 pub(crate) fn read_checkpoint(root: &Path) -> Result<u64> {
     let path = root.join("journal").join("checkpoint");
@@ -158,12 +237,20 @@ fn rebuild_ledger(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<(
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
     write_meta(&dir, led)?;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(ENTRIES_MAGIC);
-    for entry in led.entries.values() {
-        buf.extend_from_slice(&encode_entry_record(entry)?);
+    let mut entries_buf = Vec::new();
+    entries_buf.extend_from_slice(ENTRIES_MAGIC);
+    let mut index_buf = Vec::new();
+    index_buf.extend_from_slice(INDEX_MAGIC);
+    for (entry_id, slot) in &led.entries {
+        let entry = slot.to_entry(ledger_id, *entry_id).ok_or_else(|| {
+            Error::InvalidArgument("rebuild requires in-memory payloads".into())
+        })?;
+        let offset = entries_buf.len() as u64;
+        entries_buf.extend_from_slice(&encode_entry_record(&entry)?);
+        index_buf.extend_from_slice(&encode_index_record(*entry_id, offset, entry.lac));
     }
-    atomic_write(&dir.join("entries.bin"), &buf)?;
+    atomic_write(&dir.join("entries.bin"), &entries_buf)?;
+    atomic_write(&dir.join("index.bin"), &index_buf)?;
     Ok(())
 }
 
@@ -180,11 +267,20 @@ fn write_meta(dir: &Path, led: &LedgerMem) -> Result<()> {
 
 /// Ensure `entries.bin` exists with the `OLE2` magic header.
 fn ensure_entries_header(path: &Path) -> Result<()> {
+    ensure_magic_header(path, ENTRIES_MAGIC)
+}
+
+/// Ensure `index.bin` exists with the `OLI1` magic header.
+fn ensure_index_header(path: &Path) -> Result<()> {
+    ensure_magic_header(path, INDEX_MAGIC)
+}
+
+fn ensure_magic_header(path: &Path, magic: &[u8; 4]) -> Result<()> {
     if path.exists() {
         let len = fs::metadata(path)?.len();
         if len == 0 {
             let mut f = OpenOptions::new().write(true).open(path)?;
-            f.write_all(ENTRIES_MAGIC)?;
+            f.write_all(magic)?;
             f.sync_all()?;
         }
         return Ok(());
@@ -194,21 +290,34 @@ fn ensure_entries_header(path: &Path) -> Result<()> {
         .write(true)
         .truncate(true)
         .open(path)?;
-    f.write_all(ENTRIES_MAGIC)?;
+    f.write_all(magic)?;
     f.sync_all()?;
     Ok(())
 }
 
-/// Load one ledger directory into a [`LedgerMem`].
+/// Load one ledger: prefer OLI1 index (offset-only slots); rebuild index if missing.
 fn load_one(dir: &Path, ledger_id: LedgerId) -> Result<LedgerMem> {
     let raw = fs::read_to_string(dir.join("meta.json"))?;
     let meta: DiskMeta = serde_json::from_str(&raw).map_err(|e| Error::Codec(e.to_string()))?;
     let entries_path = dir.join("entries.bin");
-    let entries = if entries_path.exists() {
-        load_entries_file(ledger_id, &entries_path)?
+    let index_path = dir.join("index.bin");
+
+    let entries = if !entries_path.exists() {
+        BTreeMap::new()
     } else {
-        std::collections::BTreeMap::new()
+        // Always truncate a torn OLE2 tail before trusting offsets.
+        let entries_buf = read_entries_complete(ledger_id, &entries_path)?;
+        match load_index_file(&index_path) {
+            Ok(slots) => slots,
+            Err(_) => {
+                // Missing/corrupt index: rebuild from the complete entries buffer.
+                let (slots, index_bytes) = index_from_entries_buf(ledger_id, &entries_buf)?;
+                atomic_write(&index_path, &index_bytes)?;
+                slots
+            }
+        }
     };
+
     Ok(LedgerMem {
         master_key: meta.master_key,
         fenced: meta.fenced,
@@ -217,11 +326,32 @@ fn load_one(dir: &Path, ledger_id: LedgerId) -> Result<LedgerMem> {
     })
 }
 
-/// Load entries, truncating a torn tail if the scan reports one.
-fn load_entries_file(
-    ledger_id: LedgerId,
-    path: &Path,
-) -> Result<std::collections::BTreeMap<EntryId, Entry>> {
+/// Load OLI1 index into offset-only slots (last record per entry_id wins).
+fn load_index_file(path: &Path) -> Result<BTreeMap<EntryId, EntrySlot>> {
+    if !path.exists() {
+        return Err(Error::Codec("index.bin missing".into()));
+    }
+    let buf = fs::read(path)?;
+    if buf.len() < 4 || &buf[..4] != INDEX_MAGIC {
+        return Err(Error::Codec("index.bin magic".into()));
+    }
+    if (buf.len() - 4) % INDEX_REC_LEN != 0 {
+        return Err(Error::Codec("index.bin torn or corrupt".into()));
+    }
+    let mut out = BTreeMap::new();
+    let mut i = 4;
+    while i + INDEX_REC_LEN <= buf.len() {
+        let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+        let offset = u64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap());
+        let lac = i64::from_le_bytes(buf[i + 16..i + 24].try_into().unwrap());
+        i += INDEX_REC_LEN;
+        out.insert(entry_id, EntrySlot::with_offset(lac, offset));
+    }
+    Ok(out)
+}
+
+/// Read `entries.bin`, truncate a torn tail if present, return the complete buffer.
+fn read_entries_complete(ledger_id: LedgerId, path: &Path) -> Result<Vec<u8>> {
     let mut buf = fs::read(path)?;
     let scanned = scan_entries(ledger_id, &buf)?;
     if scanned.torn_tail {
@@ -230,7 +360,46 @@ fn load_entries_file(
         f.sync_all()?;
         buf.truncate(scanned.good_len as usize);
     }
-    decode_entries(ledger_id, &buf)
+    Ok(buf)
+}
+
+/// Build offset slots + a fresh `index.bin` buffer from a complete OLE2 file.
+///
+/// `buf` must already be torn-tail free ([`read_entries_complete`]).
+fn index_from_entries_buf(
+    ledger_id: LedgerId,
+    buf: &[u8],
+) -> Result<(BTreeMap<EntryId, EntrySlot>, Vec<u8>)> {
+    if buf.len() < 4 || &buf[..4] != ENTRIES_MAGIC {
+        return Err(Error::Codec(format!(
+            "ledger {ledger_id} entries.bin magic"
+        )));
+    }
+    let mut slots = BTreeMap::new();
+    let mut index_buf = Vec::with_capacity(4 + ((buf.len() - 4) / 20) * INDEX_REC_LEN);
+    index_buf.extend_from_slice(INDEX_MAGIC);
+    let mut i = 4usize;
+    while i < buf.len() {
+        if buf.len() - i < 20 {
+            return Err(Error::Codec(format!(
+                "ledger {ledger_id} torn entries.bin"
+            )));
+        }
+        let offset = i as u64;
+        let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+        let lac = i64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap());
+        let n = u32::from_le_bytes(buf[i + 16..i + 20].try_into().unwrap()) as usize;
+        i += 20;
+        if buf.len() - i < n {
+            return Err(Error::Codec(format!(
+                "ledger {ledger_id} torn entry payload"
+            )));
+        }
+        i += n;
+        slots.insert(entry_id, EntrySlot::with_offset(lac, offset));
+        index_buf.extend_from_slice(&encode_index_record(entry_id, offset, lac));
+    }
+    Ok((slots, index_buf))
 }
 
 /// Result of scanning `entries.bin` for complete records.
@@ -297,37 +466,12 @@ fn encode_entry_record(entry: &Entry) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Decode a complete OLE2 buffer; later records for the same id win.
-fn decode_entries(
-    ledger_id: LedgerId,
-    buf: &[u8],
-) -> Result<std::collections::BTreeMap<EntryId, Entry>> {
-    if buf.len() < 4 || &buf[..4] != ENTRIES_MAGIC {
-        return Err(Error::Codec(format!(
-            "ledger {ledger_id} entries.bin magic"
-        )));
-    }
-    let mut i = 4;
-    let mut out = std::collections::BTreeMap::new();
-    while i < buf.len() {
-        if buf.len() - i < 20 {
-            return Err(Error::Codec(format!("ledger {ledger_id} torn entries.bin")));
-        }
-        let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-        let lac = i64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap());
-        let n = u32::from_le_bytes(buf[i + 16..i + 20].try_into().unwrap()) as usize;
-        i += 20;
-        if buf.len() - i < n {
-            return Err(Error::Codec(format!(
-                "ledger {ledger_id} torn entry payload"
-            )));
-        }
-        let payload = Bytes::copy_from_slice(&buf[i..i + n]);
-        i += n;
-        // Later record for the same entryId wins (LAC refresh).
-        out.insert(entry_id, Entry::new(ledger_id, entry_id, lac, payload));
-    }
-    Ok(out)
+fn encode_index_record(entry_id: EntryId, offset: u64, lac: i64) -> [u8; INDEX_REC_LEN] {
+    let mut buf = [0u8; INDEX_REC_LEN];
+    buf[0..8].copy_from_slice(&entry_id.to_le_bytes());
+    buf[8..16].copy_from_slice(&offset.to_le_bytes());
+    buf[16..24].copy_from_slice(&lac.to_le_bytes());
+    buf
 }
 
 /// Path of `root/ledgers/{ledger_id}`.
@@ -352,4 +496,91 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::LedgerMem;
+    use tempfile::tempdir;
+
+    fn empty_led(key: &[u8]) -> LedgerMem {
+        LedgerMem {
+            master_key: key.to_vec(),
+            fenced: false,
+            explicit_lac: -1,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn index_grows_and_load_keeps_offsets() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let key = b"k";
+        persist_meta(root, 1, &empty_led(key)).unwrap();
+        let e0 = Entry::new(1, 0, -1, Bytes::from_static(b"a"));
+        let e1 = Entry::new(1, 1, 0, Bytes::from_static(b"bb"));
+        let p0 = append_entry_write(root, 1, &e0).unwrap();
+        let p1 = append_entry_write(root, 1, &e1).unwrap();
+        assert!(p1.offset > p0.offset);
+
+        let index_path = ledger_dir(root, 1).join("index.bin");
+        let index_len = fs::metadata(&index_path).unwrap().len();
+        // magic 4 + 2 * 24
+        assert_eq!(index_len, 4 + 2 * INDEX_REC_LEN as u64);
+
+        let state = load_ledgers(root).unwrap();
+        let led = state.get(1).unwrap();
+        assert_eq!(led.entries.len(), 2);
+        assert!(led.entries[&0].payload.is_none());
+        assert_eq!(led.entries[&0].offset, Some(p0.offset));
+        assert_eq!(led.entries[&1].offset, Some(p1.offset));
+        assert_eq!(read_entry_at(root, 1, p0.offset).unwrap().payload.as_ref(), b"a");
+        assert_eq!(read_entry_at(root, 1, p1.offset).unwrap().payload.as_ref(), b"bb");
+    }
+
+    #[test]
+    fn missing_index_rebuilds_from_entries() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        persist_meta(root, 2, &empty_led(b"k")).unwrap();
+        let e = Entry::new(2, 0, -1, Bytes::from_static(b"x"));
+        let paths = append_entry_write(root, 2, &e).unwrap();
+        let index_path = ledger_dir(root, 2).join("index.bin");
+        fs::remove_file(&index_path).unwrap();
+        assert!(!index_path.exists());
+
+        let state = load_ledgers(root).unwrap();
+        let slot = &state.get(2).unwrap().entries[&0];
+        assert_eq!(slot.offset, Some(paths.offset));
+        assert!(index_path.exists());
+        assert_eq!(
+            read_entry_at(root, 2, slot.offset.unwrap())
+                .unwrap()
+                .payload
+                .as_ref(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn idempotent_entry_id_last_index_record_wins() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        persist_meta(root, 3, &empty_led(b"k")).unwrap();
+        let first = Entry::new(3, 0, -1, Bytes::from_static(b"old"));
+        let second = Entry::new(3, 0, 0, Bytes::from_static(b"new"));
+        let _ = append_entry_write(root, 3, &first).unwrap();
+        let p1 = append_entry_write(root, 3, &second).unwrap();
+
+        let state = load_ledgers(root).unwrap();
+        let slot = &state.get(3).unwrap().entries[&0];
+        assert_eq!(slot.lac, 0);
+        assert_eq!(slot.offset, Some(p1.offset));
+        assert_eq!(
+            read_entry_at(root, 3, p1.offset).unwrap().payload.as_ref(),
+            b"new"
+        );
+    }
 }

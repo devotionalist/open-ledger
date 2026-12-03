@@ -112,10 +112,11 @@ Directory layout:
 ```text
 {data_dir}/
   bookie_id                         # cookie; must match the process bookie id
-  journal/journal.log
-  journal/checkpoint                # u64 little-endian; ledger storage has covered [0, checkpoint)
+  journal/journal-{globalStart}.log # BookKeeper-style segments (legacy journal.log → journal-0.log)
+  journal/checkpoint                # u64 little-endian global offset; ledger storage covered [0, checkpoint)
   ledgers/{ledgerId}/meta.json      # master_key, fenced, explicit_lac
   ledgers/{ledgerId}/entries.bin    # local entry append log in order; holes allowed
+  ledgers/{ledgerId}/index.bin      # OLI1: entryId → entries.bin offset (+ lac)
 ```
 
 Journal record (little-endian):
@@ -138,18 +139,24 @@ A successful mutation is persisted in this order:
 prepare (in-memory validation)
 → append to journal + group fsync
 → ordered apply to memory + write ledger directory:
-     create / fence / explicit LAC → write meta.json (create empty entries.bin if needed)
-     add → append one record to entries.bin (no fsync yet)
+     create / fence / explicit LAC → write meta.json (create empty entries.bin / index.bin if needed)
+     add → append one OLE2 record to entries.bin and one OLI1 record to index.bin (no fsync yet)
      delete → remove the directory
-→ for adds: entries.bin group fsync (dirty files)
+→ for adds: entries.bin + index.bin group fsync (dirty ledgers)
 → ordered advance checkpoint past the journal record
 ```
 
-Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before checkpoint, restart replays from the old checkpoint; replay of add / fence / delete is idempotent. Deleting `ledgers/` and setting checkpoint to 0 can rebuild from the journal alone; on open, if replay needs it, a **one-shot** rewrite of `entries.bin` from memory is allowed (compaction); the hot path must not do that.
+Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before checkpoint, restart replays from the old checkpoint; replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` from memory is allowed (compaction); the hot path must not do that.
+
+**Journal rotate + GC (BookKeeper-style):** when the active segment reaches `JournalBatch::max_segment_bytes` (default **64 MiB**; `0` disables), the bookie rolls a new `journal-{globalTip}.log`. After checkpoint advances, sealed segments whose end offset is `<= checkpoint` are deleted. Only fully checkpointed bytes are dropped — they already live under `ledgers/`. Configure via `openledgerd --journal-max-segment-bytes`.
+
+Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying remaining journal files cannot rebuild history that lived only in deleted segments; ledger storage is authoritative for that range.
 
 Journal and `entries.bin` each use **group commit** with **independent** knobs: waiters batch until `max_delay` (default **5ms**) or `max_records` (default **64**), then one `sync_all`; each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
 
-`entries.bin` starts with `OLE2`, then appends in order `entryId u64 | lac i64 | len u32 | payload`. The same `entryId` may appear multiple times (e.g. lac-only updates); on load, later writes override earlier ones. A tear at the end is truncated. It is not a second WAL: durable authority remains the journal; `entries.bin` is checkpointed local entry storage and must be written sequentially.
+`entries.bin` starts with `OLE2`, then appends in order `entryId u64 | lac i64 | len u32 | payload`. The same `entryId` may appear multiple times (e.g. lac-only updates); on load, later writes override earlier ones. A tear at the end is truncated. It is not a second WAL: durable authority for the uncheckpointed suffix remains the journal; `entries.bin` is checkpointed local entry storage and must be written sequentially.
+
+`index.bin` starts with `OLI1`, then fixed 24-byte little-endian records `entryId u64 | offset u64 | lac i64`, where `offset` is the byte offset of the matching OLE2 record in `entries.bin`. Same `entryId` may appear more than once; **last record wins** on load. If the index is missing or corrupt, open scans `entries.bin` and rebuilds it. **LocalBookie** keeps offset (+ lac) in memory after a durable add and reads by seek; it does not retain every payload in RAM. **MemoryBookie** keeps full payloads and does not use the index.
 
 ## 6. Client
 

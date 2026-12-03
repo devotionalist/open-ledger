@@ -79,7 +79,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 ```text
 {data_dir}/
   bookie_id                      # cookie；必须与 --bookie-id 一致
-  journal/journal.log            # WAL；add 返回前 fsync
+  journal/journal-{start}.log    # 分段 WAL（BK 风格）；add 返回前 fsync
   journal/checkpoint             # ledger storage 已覆盖 [0, checkpoint)
   ledgers/{ledgerId}/meta.json
   ledgers/{ledgerId}/entries.bin # 追加 entry log

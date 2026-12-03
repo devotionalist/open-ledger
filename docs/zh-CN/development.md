@@ -46,10 +46,11 @@ cargo test --workspace
 ```text
 {data_dir}/
   bookie_id
-  journal/journal.log
+  journal/journal-{start}.log
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
   ledgers/{ledgerId}/entries.bin   # 顺序追加，热路径禁止整文件重写
+  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset；LocalBookie seek 读
 ```
 
 ## 5. 本地进程与镜像

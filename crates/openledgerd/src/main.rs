@@ -60,6 +60,11 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     journal_batch_max: usize,
 
+    /// Roll `journal-{start}.log` when the active segment reaches this size.
+    /// Fully checkpointed sealed segments are then deleted. `0` disables. Default: 64 MiB.
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    journal_max_segment_bytes: u64,
+
     /// Entries (`entries.bin`) group-commit: max delay before force (milliseconds).
     #[arg(long, default_value_t = 5)]
     entries_batch_ms: u64,
@@ -102,6 +107,7 @@ async fn main() -> open_ledger::Result<()> {
     let journal_batch = JournalBatch {
         max_delay: Duration::from_millis(args.journal_batch_ms),
         max_records: args.journal_batch_max,
+        max_segment_bytes: args.journal_max_segment_bytes,
     };
     let entries_batch = EntriesBatch {
         max_delay: Duration::from_millis(args.entries_batch_ms),
@@ -110,6 +116,7 @@ async fn main() -> open_ledger::Result<()> {
     info!(
         journal_batch_ms = args.journal_batch_ms,
         journal_batch_max = args.journal_batch_max,
+        journal_max_segment_bytes = args.journal_max_segment_bytes,
         entries_batch_ms = args.entries_batch_ms,
         entries_batch_max = args.entries_batch_max,
         "journal + entries group-commit batching"

@@ -78,7 +78,7 @@ Script: [`scripts/k8s-fault.sh`](../../scripts/k8s-fault.sh). Namespace default 
 | ID | Inject | Verify | Expect |
 |---|---|---|---|
 | F01 | No fault | Oxia + bookie Pods Ready (`2/2` with AR sidecar, else `1/1`); `--ready` | Baseline passes |
-| F02 | `kubectl delete pod bookie-0` | STS Ready; `--ready`; PVC cookie=`bookie-0`, `journal/journal.log` present | Process durability |
+| F02 | `kubectl delete pod bookie-0` | STS Ready; `--ready`; PVC cookie=`bookie-0`, `journal/journal-*.log` present | Process durability |
 | F03 | `kubectl delete pod bookie-1` | Same as F02, id=`bookie-1` | Same |
 | F04 | Delete two bookie Pods in a row | Both back to 2/2 Ready | No stuck rollout |
 | F05 | Read PVC dir on node | `bookie_id` matches ordinal | Identity pinned to disk, not Pod UID |

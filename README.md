@@ -35,9 +35,10 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 ```text
 {data_dir}/
   bookie_id
-  journal/journal.log
+  journal/journal-{start}.log   # segmented WAL (BK-style)
   ledgers/{ledgerId}/meta.json
-  ledgers/{ledgerId}/entries.bin
+  ledgers/{ledgerId}/entries.bin   # OLE2 payloads
+  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset (+ lac)
 ```
 
 ## Roadmap

@@ -45,10 +45,11 @@ cargo test --workspace
 ```text
 {data_dir}/
   bookie_id
-  journal/journal.log
+  journal/journal-{start}.log
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
   ledgers/{ledgerId}/entries.bin   # sequential append; never rewrite whole file on hot path
+  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset; LocalBookie seek reads
 ```
 
 ## 5. Local process and images

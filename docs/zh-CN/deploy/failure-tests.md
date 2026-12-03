@@ -78,7 +78,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 | ID | 注入 | 验证 | 期望 |
 |---|---|---|---|
 | F01 | 无故障 | Oxia + bookie Pod Ready（有 AR sidecar 为 `2/2`，否则 `1/1`）；`--ready` | baseline 过 |
-| F02 | `kubectl delete pod bookie-0` | STS 拉起后 Ready；`--ready`；节点 PVC 上 cookie=`bookie-0`、`journal/journal.log` 仍在 | 进程级耐久 |
+| F02 | `kubectl delete pod bookie-0` | STS 拉起后 Ready；`--ready`；节点 PVC 上 cookie=`bookie-0`、`journal/journal-*.log` 仍在 | 进程级耐久 |
 | F03 | `kubectl delete pod bookie-1` | 同 F02，id=`bookie-1` | 同上 |
 | F04 | 连续删两个 bookie Pod | 都回到 2/2 Ready | 无卡死 |
 | F05 | 读节点上 PVC 目录 | `bookie_id` 与 ordinal 一致 | 身份钉在盘上，不跟临时 Pod UID |

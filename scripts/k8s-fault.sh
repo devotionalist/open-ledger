@@ -46,7 +46,7 @@ cookie_on_node() {
 journal_on_node() {
   local ordinal=$1
   colima ssh -- sudo sh -c \
-    "test -f /var/lib/rancher/k3s/storage/pvc-*_open-ledger_data-bookie-${ordinal}/journal/journal.log"
+    "ls /var/lib/rancher/k3s/storage/pvc-*_open-ledger_data-bookie-${ordinal}/journal/journal-*.log >/dev/null 2>&1"
 }
 
 need kubectl

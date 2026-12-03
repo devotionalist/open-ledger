@@ -2,19 +2,24 @@
 //!
 //! Durability pipeline (design §5):
 //! `prepare` → journal append + **group** `sync_all` → ordered `apply` + write →
-//! entries **group** `sync_all` (adds) → ordered checkpoint.
+//! entries **group** `sync_all` (adds) → ordered checkpoint → journal segment GC.
 //! Ack returns only after journal force **and** (for adds) entries force cover the record,
-//! then checkpoint advances.
+//! then checkpoint advances. Segments (`journal-{start}.log`) roll at
+//! [`JournalBatch::max_segment_bytes`]; fully checkpointed sealed segments are deleted.
 //!
 //! Layout:
 //! ```text
 //! {root}/
 //!   bookie_id
-//!   journal/journal.log
-//!   journal/checkpoint
+//!   journal/journal-{globalStart}.log   # BookKeeper-style segments
+//!   journal/checkpoint                  # global u64 byte offset
 //!   ledgers/{ledgerId}/meta.json
-//!   ledgers/{ledgerId}/entries.bin
+//!   ledgers/{ledgerId}/entries.bin   # OLE2 payloads
+//!   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset (+ lac)
 //! ```
+//!
+//! After a durable add, LocalBookie keeps index offsets and drops payloads from
+//! RAM; [`Self::read_entry`] seeks via `index.bin` / stored offset.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -39,6 +44,8 @@ const LEDGER_STORE_KEY: &[u8] = b"ledger-store-key";
 const DEFAULT_BATCH_DELAY: Duration = Duration::from_millis(5);
 /// Shared default waiter threshold for journal and entries group commit.
 const DEFAULT_BATCH_MAX_RECORDS: usize = 64;
+/// Default max size of one journal segment before rotate (64 MiB). `0` disables rotate/GC.
+const DEFAULT_JOURNAL_MAX_SEGMENT: u64 = 64 * 1024 * 1024;
 
 fn validate_batch_max(kind: &str, max_records: usize) -> Result<()> {
     if max_records == 0 {
@@ -58,6 +65,11 @@ pub struct JournalBatch {
     pub max_delay: Duration,
     /// Force when at least this many waiters are pending (must be >= 1).
     pub max_records: usize,
+    /// Roll to a new `journal-{start}.log` when the active segment reaches this size.
+    ///
+    /// `0` disables rotation and segment GC (single segment grows without bound).
+    /// After checkpoint, sealed segments whose end offset is `<= checkpoint` are deleted.
+    pub max_segment_bytes: u64,
 }
 
 impl Default for JournalBatch {
@@ -66,6 +78,7 @@ impl Default for JournalBatch {
             // Enough to absorb concurrent RPC bursts without stacking solo-write latency too hard.
             max_delay: DEFAULT_BATCH_DELAY,
             max_records: DEFAULT_BATCH_MAX_RECORDS,
+            max_segment_bytes: DEFAULT_JOURNAL_MAX_SEGMENT,
         }
     }
 }
@@ -104,12 +117,14 @@ impl EntriesBatch {
     }
 }
 
-/// Shared force state for journal group commit.
+/// Shared force state for journal group commit (offsets are **global** across segments).
 struct JournalForceState {
-    /// Bytes written to the journal file (logical end).
+    /// Global byte end of all journal data.
     written_off: u64,
-    /// Highest offset known durable after `sync_all`.
+    /// Highest global offset known durable after `sync_all`.
     forced_off: u64,
+    /// Global start offset of the active segment file.
+    active_start: u64,
     /// Waiters blocked in [`GroupJournal::append_force`].
     waiters: usize,
     /// A thread is currently running the batch wait + `sync_all`.
@@ -120,8 +135,92 @@ struct JournalForceState {
     force_count: u64,
 }
 
-/// Append-only journal with timed / count-based group commit.
+fn segment_path(dir: &Path, start: u64) -> PathBuf {
+    dir.join(format!("journal-{start}.log"))
+}
+
+fn parse_segment_start(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("journal-")?.strip_suffix(".log")?;
+    rest.parse().ok()
+}
+
+/// List `(start_off, path)` ascending. Migrates legacy `journal.log` → `journal-0.log`.
+fn list_journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let legacy = dir.join("journal.log");
+    if legacy.exists() {
+        let dest = segment_path(dir, 0);
+        if dest.exists() {
+            return Err(Error::Codec(
+                "both journal.log and journal-0.log present; refuse ambiguous layout".into(),
+            ));
+        }
+        fs::rename(&legacy, &dest)?;
+    }
+    let mut segs = Vec::new();
+    if !dir.exists() {
+        return Ok(segs);
+    }
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(start) = parse_segment_start(name) {
+            segs.push((start, ent.path()));
+        }
+    }
+    segs.sort_by_key(|(s, _)| *s);
+    Ok(segs)
+}
+
+/// Scan all segments into global `(offset, Rec)` plus durable tip length.
+fn scan_journal_dir(dir: &Path) -> Result<(Vec<(u64, Rec)>, u64)> {
+    let mut segs = list_journal_segments(dir)?;
+    if segs.is_empty() {
+        let path = segment_path(dir, 0);
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        segs.push((0, path));
+    }
+
+    let mut records = Vec::new();
+    let mut expected_start = segs[0].0;
+    let last_i = segs.len() - 1;
+    for (i, (start, path)) in segs.iter().enumerate() {
+        if *start != expected_start {
+            return Err(Error::Codec(format!(
+                "journal segment gap: expected start {expected_start}, found {start}"
+            )));
+        }
+        let mut buf = fs::read(path)?;
+        let scanned = journal::scan(&buf)?;
+        if scanned.torn_tail {
+            if i != last_i {
+                return Err(Error::Codec(format!(
+                    "torn journal tail in sealed segment {}",
+                    path.display()
+                )));
+            }
+            buf.truncate(scanned.good_len as usize);
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(scanned.good_len)?;
+            f.sync_all()?;
+        }
+        for (local, rec) in scanned.records {
+            records.push((start + local, rec));
+        }
+        expected_start = start + scanned.good_len;
+    }
+    Ok((records, expected_start))
+}
+
+/// Append-only segmented journal with timed / count-based group commit (BK-style).
 struct GroupJournal {
+    dir: PathBuf,
     file: Mutex<File>,
     force: Mutex<JournalForceState>,
     cv: Condvar,
@@ -129,19 +228,22 @@ struct GroupJournal {
 }
 
 impl GroupJournal {
-    fn open(path: &Path, start_off: u64, batch: JournalBatch) -> Result<Self> {
+    fn open(dir: &Path, active_start: u64, tip: u64, batch: JournalBatch) -> Result<Self> {
         let batch = batch.validated()?;
+        let path = segment_path(dir, active_start);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(path)?;
+            .open(&path)?;
         Ok(Self {
+            dir: dir.to_path_buf(),
             file: Mutex::new(file),
             force: Mutex::new(JournalForceState {
-                written_off: start_off,
-                forced_off: start_off,
+                written_off: tip,
+                forced_off: tip,
+                active_start,
                 waiters: 0,
                 flushing: false,
                 last_err: None,
@@ -153,21 +255,51 @@ impl GroupJournal {
         })
     }
 
-    /// Append `bytes` and block until a `sync_all` covers `end_off`.
-    ///
-    /// Returns the journal end offset after this record (checkpoint candidate).
+    /// Roll to a new segment starting at the current global tip. Lock order: file then force.
+    fn rotate_locked(file: &mut File, force: &mut JournalForceState, dir: &Path) -> Result<()> {
+        file.sync_all()?;
+        let new_start = force.written_off;
+        if new_start < force.active_start {
+            return Err(Error::Codec("journal rotate: tip before active_start".into()));
+        }
+        // Already at a fresh empty segment.
+        if new_start == force.active_start {
+            let local = file.seek(SeekFrom::End(0))?;
+            if local == 0 {
+                return Ok(());
+            }
+        }
+        let path = segment_path(dir, new_start);
+        let new_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        *file = new_file;
+        force.active_start = new_start;
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+        Ok(())
+    }
+
+    /// Append `bytes` and block until a `sync_all` covers global `end_off`.
     fn append_force(&self, bytes: &[u8]) -> Result<u64> {
         let end_off = {
             let mut f = self.file.lock().expect("journal file");
+            let mut st = self.force.lock().expect("journal force");
+            if self.batch.max_segment_bytes > 0 {
+                let local = f.seek(SeekFrom::End(0))?;
+                if local >= self.batch.max_segment_bytes {
+                    Self::rotate_locked(&mut f, &mut st, &self.dir)?;
+                }
+            }
             f.seek(SeekFrom::End(0))?;
             f.write_all(bytes)?;
-            let end = f.stream_position()?;
-            let mut st = self.force.lock().expect("journal force");
+            let local_end = f.stream_position()?;
+            let end = st.active_start + local_end;
             st.written_off = end;
             st.waiters += 1;
             st.last_err = None;
             if st.waiters >= self.batch.max_records {
-                // Wake the flusher early when the count threshold is hit.
                 self.cv.notify_all();
             }
             end
@@ -255,6 +387,34 @@ impl GroupJournal {
 
     fn written_off(&self) -> u64 {
         self.force.lock().expect("journal force").written_off
+    }
+
+    fn active_start(&self) -> u64 {
+        self.force.lock().expect("journal force").active_start
+    }
+
+    /// Delete sealed segments fully covered by `checkpoint`. Keeps the active segment.
+    fn gc_sealed_segments(&self, checkpoint: u64) -> Result<usize> {
+        if self.batch.max_segment_bytes == 0 {
+            return Ok(0);
+        }
+        let active = self.active_start();
+        let mut removed = 0usize;
+        for (start, path) in list_journal_segments(&self.dir)? {
+            if start == active {
+                continue;
+            }
+            let len = fs::metadata(&path)?.len();
+            let end = start + len;
+            if end <= checkpoint {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        }
+        Ok(removed)
     }
 }
 
@@ -347,7 +507,7 @@ impl GroupEntries {
             drop(st);
             let sync_res: Result<()> = paths
                 .iter()
-                .try_for_each(|p| disk::sync_file_and_parent(p));
+                .try_for_each(|p| disk::sync_entries_and_index(p));
             st = self.force.lock().expect("entries force");
             st.flushing = false;
             match sync_res {
@@ -378,7 +538,7 @@ impl GroupEntries {
             st.dirty.drain().collect::<Vec<_>>()
         };
         for p in &paths {
-            disk::sync_file_and_parent(p)?;
+            disk::sync_entries_and_index(p)?;
         }
         let mut st = self.force.lock().expect("entries force");
         st.forced_ticket = st.next_ticket;
@@ -420,6 +580,14 @@ fn wait_batch_window<'a, T>(
         }
     }
     st
+}
+
+/// How to materialize one entry after releasing the state lock.
+enum EntryFetch {
+    /// Payload still in RAM.
+    Cached(Entry),
+    /// Seek `entries.bin` at this OLE2 offset.
+    Seek(u64),
 }
 
 /// In-order cursor for journal-offset ordered phases (apply+write, or checkpoint).
@@ -521,34 +689,24 @@ impl LocalBookie {
             fs::write(&cookie_path, bookie_id.as_bytes())?;
         }
 
-        let journal_path = root.join("journal").join("journal.log");
-        let mut buf = if journal_path.exists() {
-            fs::read(&journal_path)?
-        } else {
-            Vec::new()
-        };
-        let scanned = journal::scan(&buf)?;
-        if scanned.torn_tail {
-            buf.truncate(scanned.good_len as usize);
-            let f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&journal_path)?;
-            f.set_len(scanned.good_len)?;
-            f.sync_all()?;
-        }
-        let good_len = scanned.good_len;
+        let jdir = root.join("journal");
+        let (records, tip) = scan_journal_dir(&jdir)?;
+        let segs = list_journal_segments(&jdir)?;
+        let active_start = segs.last().map(|(s, _)| *s).unwrap_or(0);
 
         let mut state = disk::load_ledgers(&root)?;
-        let checkpoint = disk::read_checkpoint(&root)?;
-        if checkpoint > good_len {
+        let mut checkpoint = disk::read_checkpoint(&root)?;
+        // GC may leave the first segment starting above 0; checkpoint past tip is corrupt.
+        if tip == 0 && checkpoint != 0 {
+            disk::write_checkpoint(&root, 0)?;
+            checkpoint = 0;
+        } else if checkpoint > tip {
             return Err(Error::Codec(format!(
-                "checkpoint {checkpoint} exceeds journal length {good_len}"
+                "checkpoint {checkpoint} exceeds journal tip {tip}"
             )));
         }
         let mut replayed = false;
-        for (off, rec) in &scanned.records {
+        for (off, rec) in &records {
             if *off < checkpoint {
                 continue;
             }
@@ -557,10 +715,11 @@ impl LocalBookie {
         }
         if replayed {
             disk::rebuild_ledgers(&root, &state)?;
-            disk::write_checkpoint(&root, good_len)?;
+            disk::reload_index_slots(&root, &mut state)?;
+            disk::write_checkpoint(&root, tip)?;
         }
 
-        let journal = GroupJournal::open(&journal_path, good_len, journal_batch)?;
+        let journal = GroupJournal::open(&jdir, active_start, tip, journal_batch)?;
         let entries = GroupEntries::new(entries_batch)?;
         Ok(Self {
             root,
@@ -568,13 +727,9 @@ impl LocalBookie {
             state: Mutex::new(state),
             journal,
             entries,
-            apply: Mutex::new(CommitState {
-                next_off: good_len,
-            }),
+            apply: Mutex::new(CommitState { next_off: tip }),
             apply_cv: Condvar::new(),
-            ckpt: Mutex::new(CommitState {
-                next_off: good_len,
-            }),
+            ckpt: Mutex::new(CommitState { next_off: tip }),
             ckpt_cv: Condvar::new(),
         })
     }
@@ -597,13 +752,10 @@ impl LocalBookie {
         let mut ledgers = Vec::new();
         if max_ledgers > 0 {
             for (id, led) in state.iter().take(max_ledgers) {
-                let last_entry_id = led.entries.keys().next_back().copied().map(|e| e as i64).unwrap_or(-1);
-                let piggy = led
-                    .entries
-                    .iter()
-                    .max_by_key(|(eid, _)| *eid)
-                    .map(|(_, e)| e.lac)
-                    .unwrap_or(-1);
+                let (last_entry_id, piggy) = match led.entries.iter().next_back() {
+                    Some((eid, slot)) => (*eid as i64, slot.lac),
+                    None => (-1, -1),
+                };
                 let lac = led.explicit_lac.max(piggy);
                 ledgers.push(LedgerSummary {
                     ledger_id: *id,
@@ -715,12 +867,21 @@ impl LocalBookie {
         self.mutate(Rec::Delete { ledger_id })
     }
 
-    /// Read one entry.
+    /// Read one entry (seek via index offset when payload is not in RAM).
     pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
-        self.state
-            .lock()
-            .expect("state")
-            .read_entry(ledger_id, entry_id)
+        let disk_offset = {
+            let state = self.state.lock().expect("state");
+            let led = state.get(ledger_id).ok_or(Error::NotFound(ledger_id))?;
+            let slot = led.entries.get(&entry_id).ok_or(Error::NoSuchEntry {
+                ledger_id,
+                entry_id,
+            })?;
+            if let Some(entry) = slot.to_entry(ledger_id, entry_id) {
+                return Ok(entry);
+            }
+            slot.require_offset(ledger_id, entry_id)?
+        };
+        disk::read_entry_at(&self.root, ledger_id, disk_offset)
     }
 
     /// Entries with `entry_id >= from`, gaps skipped, at most `max`.
@@ -730,10 +891,32 @@ impl LocalBookie {
         from_entry_id: EntryId,
         max: usize,
     ) -> Result<Vec<Entry>> {
-        self.state
-            .lock()
-            .expect("state")
-            .read_entries(ledger_id, from_entry_id, max)
+        // Collect under the lock; seek outside so disk I/O does not hold state.
+        let fetches: Vec<EntryFetch> = {
+            let state = self.state.lock().expect("state");
+            let led = state.get(ledger_id).ok_or(Error::NotFound(ledger_id))?;
+            led.entries
+                .range(from_entry_id..)
+                .take(max)
+                .map(|(id, slot)| {
+                    if let Some(entry) = slot.to_entry(ledger_id, *id) {
+                        Ok(EntryFetch::Cached(entry))
+                    } else {
+                        Ok(EntryFetch::Seek(slot.require_offset(ledger_id, *id)?))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(fetches.len());
+        for fetch in fetches {
+            match fetch {
+                EntryFetch::Cached(entry) => out.push(entry),
+                EntryFetch::Seek(offset) => {
+                    out.push(disk::read_entry_at(&self.root, ledger_id, offset)?)
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Entry ids stored here, ascending.
@@ -743,7 +926,15 @@ impl LocalBookie {
 
     fn mutate(&self, rec: Rec) -> Result<()> {
         {
-            let state = self.state.lock().expect("state");
+            let mut state = self.state.lock().expect("state");
+            if let Rec::Add {
+                ledger_id,
+                entry_id,
+                ..
+            } = &rec
+            {
+                Self::hydrate_entry(&self.root, &mut state, *ledger_id, *entry_id)?;
+            }
             if !state.prepare(&rec)? {
                 return Ok(());
             }
@@ -764,7 +955,7 @@ impl LocalBookie {
             path_res?
         };
 
-        // Phase 2: group-commit entries.bin (concurrent waiters coalesce).
+        // Phase 2: group-commit entries.bin + index.bin (concurrent waiters coalesce).
         let entries_res = entries_path.map_or(Ok(()), |path| self.entries.force_path(&path));
 
         // Phase 3: ordered checkpoint after data durability.
@@ -779,6 +970,9 @@ impl LocalBookie {
             self.ckpt_cv.notify_all();
             entries_res.and(ckpt_res)?;
         }
+        // Drop sealed segments fully covered by the durable checkpoint (BK-style GC).
+        let cp = disk::read_checkpoint(&self.root).unwrap_or(end_off);
+        let _ = self.journal.gc_sealed_segments(cp);
         Ok(())
     }
 
@@ -786,6 +980,15 @@ impl LocalBookie {
     fn apply_and_persist(&self, rec: &Rec) -> Result<Option<PathBuf>> {
         {
             let mut state = self.state.lock().expect("state");
+            if let Rec::Add {
+                ledger_id,
+                entry_id,
+                ..
+            } = rec
+            {
+                // Re-hydrate if a prior force cleared the payload between prepare and apply.
+                Self::hydrate_entry(&self.root, &mut state, *ledger_id, *entry_id)?;
+            }
             state.apply(rec.clone())?;
         }
         self.persist_write(rec)
@@ -809,20 +1012,52 @@ impl LocalBookie {
                 entry_id,
                 ..
             } => {
-                let state = self.state.lock().expect("state");
-                let entry = state
-                    .get(*ledger_id)
-                    .and_then(|l| l.entries.get(entry_id))
-                    .cloned()
-                    .ok_or(Error::NotFound(*ledger_id))?;
-                let path = disk::append_entry_write(&self.root, *ledger_id, &entry)?;
-                Ok(Some(path))
+                let entry = {
+                    let state = self.state.lock().expect("state");
+                    let slot = state
+                        .get(*ledger_id)
+                        .and_then(|l| l.entries.get(entry_id))
+                        .ok_or(Error::NotFound(*ledger_id))?;
+                    slot.to_entry(*ledger_id, *entry_id).ok_or_else(|| {
+                        Error::InvalidArgument("add persist requires in-memory payload".into())
+                    })?
+                };
+                let paths = disk::append_entry_write(&self.root, *ledger_id, &entry)?;
+                self.state.lock().expect("state").set_entry_disk_loc(
+                    *ledger_id,
+                    *entry_id,
+                    paths.offset,
+                    entry.lac,
+                )?;
+                Ok(Some(paths.entries))
             }
             Rec::Delete { ledger_id } => {
                 disk::remove_ledger_dir(&self.root, *ledger_id)?;
                 Ok(None)
             }
         }
+    }
+
+    /// Load payload from `entries.bin` when the slot is index-only (conflict check).
+    fn hydrate_entry(
+        root: &Path,
+        state: &mut BookieState,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+    ) -> Result<()> {
+        let Some(led) = state.get_mut(ledger_id) else {
+            return Ok(());
+        };
+        let Some(slot) = led.entries.get_mut(&entry_id) else {
+            return Ok(());
+        };
+        if slot.payload.is_some() {
+            return Ok(());
+        }
+        let offset = slot.require_offset(ledger_id, entry_id)?;
+        let entry = disk::read_entry_at(root, ledger_id, offset)?;
+        slot.payload = Some(entry.payload);
+        Ok(())
     }
 
     fn master_key_for(&self, ledger_id: LedgerId) -> Result<Vec<u8>> {
@@ -994,6 +1229,8 @@ mod tests {
             JournalBatch {
                 max_delay: Duration::ZERO,
                 max_records: 1,
+                // Keep a single growing segment for replay-from-journal-alone tests.
+                max_segment_bytes: 0,
             },
             EntriesBatch {
                 max_delay: Duration::ZERO,
@@ -1072,7 +1309,7 @@ mod tests {
                 .unwrap();
             b.flush().unwrap();
         }
-        let jpath = dir.path().join("journal").join("journal.log");
+        let jpath = segment_path(&dir.path().join("journal"), 0);
         {
             let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
             f.write_all(&[0x4f, 0x4c, 0x4a, 0x31, 0xff]).unwrap(); // partial OLJ1
@@ -1173,6 +1410,7 @@ mod tests {
         let journal = JournalBatch {
             max_delay: Duration::from_secs(30),
             max_records: 4,
+            max_segment_bytes: 0,
         };
         let entries = EntriesBatch {
             max_delay: Duration::from_secs(30),
@@ -1209,6 +1447,33 @@ mod tests {
     }
 
     #[test]
+    fn index_seek_read_after_reopen() {
+        let dir = tempdir().unwrap();
+        let key = b"secret";
+        let index_path = dir.path().join("ledgers/1/index.bin");
+        {
+            let b = open_sync(dir.path(), "b0");
+            b.create_ledger(1, key).unwrap();
+            for i in 0..20u64 {
+                b.add_entry(1, i, i as i64 - 1, Bytes::from(format!("p{i}")), key)
+                    .unwrap();
+            }
+            assert!(index_path.exists());
+            let len = fs::metadata(&index_path).unwrap().len();
+            assert_eq!(len, 4 + 20 * 24);
+            // Hot path dropped payloads; still readable via seek.
+            assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"p0");
+            assert_eq!(b.read_entry(1, 19).unwrap().payload.as_ref(), b"p19");
+            assert_eq!(b.read_last_confirmed(1).unwrap(), 18);
+        }
+        let b = open_sync(dir.path(), "b0");
+        assert_eq!(b.read_entry(1, 7).unwrap().payload.as_ref(), b"p7");
+        let batch = b.read_entries(1, 18, 5).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[1].payload.as_ref(), b"p19");
+    }
+
+    #[test]
     fn cookie_mismatch_refuses_open() {
         let dir = tempdir().unwrap();
         open_sync(dir.path(), "b0");
@@ -1218,5 +1483,99 @@ mod tests {
             Err(err) => panic!("expected InvalidArgument, got {err}"),
             Ok(_) => panic!("expected cookie mismatch error"),
         }
+    }
+
+    #[test]
+    fn journal_rotates_and_gcs_sealed_segments() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        let journal = JournalBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+            max_segment_bytes: 400,
+        };
+        let entries = EntriesBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+        };
+        let jdir = dir.path().join("journal");
+        {
+            let b = LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap();
+            b.create_ledger(1, key).unwrap();
+            let mut saw_rotate = false;
+            for i in 0..60u64 {
+                b.add_entry(1, i, i as i64 - 1, Bytes::from(vec![1u8; 24]), key)
+                    .unwrap();
+                if b.journal.active_start() > 0 {
+                    saw_rotate = true;
+                }
+            }
+            assert!(saw_rotate, "expected segment rotation (active_start > 0)");
+            let segs = list_journal_segments(&jdir).unwrap();
+            // Checkpoint covers sealed segments ⇒ GC leaves the active file.
+            assert_eq!(
+                segs.last().map(|(s, _)| *s),
+                Some(b.journal.active_start()),
+                "active segment must remain"
+            );
+            assert!(
+                segs.iter().all(|(s, _)| *s >= b.journal.active_start()),
+                "no segment should start before active after GC: {segs:?}"
+            );
+            assert_eq!(b.last_entry_id(1).unwrap(), 59);
+        }
+        let b = LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap();
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), &[1u8; 24]);
+        assert_eq!(b.read_entry(1, 59).unwrap().payload.as_ref(), &[1u8; 24]);
+    }
+
+    #[test]
+    fn journal_max_segment_zero_disables_rotate() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        let journal = JournalBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+            max_segment_bytes: 0,
+        };
+        let entries = EntriesBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+        };
+        let b = LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap();
+        b.create_ledger(1, key).unwrap();
+        for i in 0..40u64 {
+            b.add_entry(1, i, i as i64 - 1, Bytes::from(vec![2u8; 32]), key)
+                .unwrap();
+        }
+        let segs = list_journal_segments(&dir.path().join("journal")).unwrap();
+        assert_eq!(segs.len(), 1, "rotate disabled ⇒ single segment");
+        let len = fs::metadata(&segs[0].1).unwrap().len();
+        assert!(len > 400, "single segment should keep growing, len={len}");
+    }
+
+    #[test]
+    fn migrates_legacy_journal_log_on_open() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        {
+            let (j, e) = sync_batches();
+            let b = LocalBookie::open_with_batch(dir.path(), "b0", j, e).unwrap();
+            b.create_ledger(1, key).unwrap();
+            b.add_entry(1, 0, -1, Bytes::from_static(b"legacy"), key)
+                .unwrap();
+        }
+        let jdir = dir.path().join("journal");
+        let modern = segment_path(&jdir, 0);
+        assert!(modern.exists());
+        // Rename back to legacy name to simulate an old data dir.
+        let legacy = jdir.join("journal.log");
+        fs::rename(&modern, &legacy).unwrap();
+        assert!(legacy.exists());
+        let (j, e) = sync_batches();
+        let b = LocalBookie::open_with_batch(dir.path(), "b0", j, e).unwrap();
+        assert!(!legacy.exists());
+        assert!(segment_path(&jdir, 0).exists());
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"legacy");
     }
 }
