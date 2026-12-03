@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use open_ledger::{LedgerStore, LocalBookie, Quorum};
+use open_ledger::{EntriesBatch, JournalBatch, LedgerStore, LocalBookie, Quorum};
 use tonic::transport::Server;
 use tracing::{info, warn, Level};
 use tracing_subscriber::EnvFilter;
@@ -43,6 +43,22 @@ struct Args {
     #[arg(long, default_value_t = 25)]
     shutdown_grace_secs: u64,
 
+    /// Journal group-commit: max delay before force (milliseconds). `0` = no time wait.
+    #[arg(long, default_value_t = 5)]
+    journal_batch_ms: u64,
+
+    /// Journal group-commit: force when at least this many waiters are pending.
+    #[arg(long, default_value_t = 64)]
+    journal_batch_max: usize,
+
+    /// Entries (`entries.bin`) group-commit: max delay before force (milliseconds).
+    #[arg(long, default_value_t = 5)]
+    entries_batch_ms: u64,
+
+    /// Entries group-commit: force when at least this many waiters are pending.
+    #[arg(long, default_value_t = 64)]
+    entries_batch_max: usize,
+
     /// Optional smoke: create ledger 1 and append one entry then exit.
     #[arg(long, default_value_t = false)]
     smoke: bool,
@@ -64,7 +80,27 @@ async fn main() -> open_ledger::Result<()> {
         "opening local bookie"
     );
 
-    let bookie = Arc::new(LocalBookie::open(&args.data_dir, args.bookie_id.clone())?);
+    let journal_batch = JournalBatch {
+        max_delay: Duration::from_millis(args.journal_batch_ms),
+        max_records: args.journal_batch_max,
+    };
+    let entries_batch = EntriesBatch {
+        max_delay: Duration::from_millis(args.entries_batch_ms),
+        max_records: args.entries_batch_max,
+    };
+    info!(
+        journal_batch_ms = args.journal_batch_ms,
+        journal_batch_max = args.journal_batch_max,
+        entries_batch_ms = args.entries_batch_ms,
+        entries_batch_max = args.entries_batch_max,
+        "journal + entries group-commit batching"
+    );
+    let bookie = Arc::new(LocalBookie::open_with_batch(
+        &args.data_dir,
+        args.bookie_id.clone(),
+        journal_batch,
+        entries_batch,
+    )?);
 
     if args.smoke {
         let ens = vec![args.bookie_id.clone()];

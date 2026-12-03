@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use open_ledger::{Error, LedgerStore, LocalBookie, Quorum};
+use open_ledger::{Error, LocalBookie};
 use prost::Message;
 use prost_types::Any;
 use tonic::{Request, Response, Status};
@@ -66,6 +66,16 @@ fn map_err(err: Error) -> Status {
             0,
             err.to_string(),
         ),
+        Error::NoSuchEntry {
+            ledger_id,
+            entry_id,
+        } => (
+            tonic::Code::NotFound,
+            ErrKind::NoSuchEntry,
+            *ledger_id,
+            *entry_id,
+            err.to_string(),
+        ),
         Error::Fenced(id) => (
             tonic::Code::FailedPrecondition,
             ErrKind::Fenced,
@@ -78,6 +88,23 @@ fn map_err(err: Error) -> Status {
             ErrKind::Fenced,
             *id,
             0,
+            err.to_string(),
+        ),
+        Error::Unauthorized(id) => (
+            tonic::Code::PermissionDenied,
+            ErrKind::Unauthorized,
+            *id,
+            0,
+            err.to_string(),
+        ),
+        Error::Conflict {
+            ledger_id,
+            entry_id,
+        } => (
+            tonic::Code::Aborted,
+            ErrKind::Conflict,
+            *ledger_id,
+            *entry_id,
             err.to_string(),
         ),
         Error::BadEntryId {
@@ -132,7 +159,16 @@ fn to_pb_entry(e: open_ledger::Entry) -> Entry {
     }
 }
 
-/// Offload synchronous LedgerStore work; reaction thread only awaits the join.
+#[allow(clippy::result_large_err)]
+fn require_key(key: &[u8]) -> Result<(), Status> {
+    if key.is_empty() {
+        Err(Status::invalid_argument("master key must not be empty"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Offload synchronous bookie work; reaction thread only awaits the join.
 #[allow(clippy::result_large_err)] // tonic::Status is large; matching gRPC handlers.
 async fn react<T, F>(bookie: &Arc<LocalBookie>, f: F) -> Result<T, Status>
 where
@@ -153,15 +189,9 @@ impl BookieRpc for BookieService {
         req: Request<CreateLedgerRequest>,
     ) -> Result<Response<CreateLedgerResponse>, Status> {
         let r = req.into_inner();
-        let bookie_id = self.bookie.bookie_id().to_string();
-        let _master_key = r.master_key; // M0/M1: auth key reserved for later
+        require_key(&r.master_key)?;
         react(&self.bookie, move |b| {
-            b.create(
-                r.ledger_id,
-                Quorum::ONE,
-                vec![bookie_id.clone()],
-                &bookie_id,
-            )
+            b.create_ledger(r.ledger_id, &r.master_key)
         })
         .await?;
         Ok(Response::new(CreateLedgerResponse {}))
@@ -172,12 +202,14 @@ impl BookieRpc for BookieService {
         req: Request<AddEntryRequest>,
     ) -> Result<Response<AddEntryResponse>, Status> {
         let r = req.into_inner();
+        require_key(&r.master_key)?;
         react(&self.bookie, move |b| {
-            b.append(
+            b.add_entry(
                 r.ledger_id,
                 r.entry_id,
                 r.lac,
                 Bytes::from(r.payload),
+                &r.master_key,
             )
         })
         .await?;
@@ -188,14 +220,15 @@ impl BookieRpc for BookieService {
         &self,
         req: Request<RecoveryAddEntryRequest>,
     ) -> Result<Response<RecoveryAddEntryResponse>, Status> {
-        // M0 LocalBookie has no separate recovery path; append after fence via recover/close.
         let r = req.into_inner();
+        require_key(&r.master_key)?;
         react(&self.bookie, move |b| {
-            b.append(
+            b.recovery_add_entry(
                 r.ledger_id,
                 r.entry_id,
                 r.lac,
                 Bytes::from(r.payload),
+                &r.master_key,
             )
         })
         .await?;
@@ -208,11 +241,7 @@ impl BookieRpc for BookieService {
     ) -> Result<Response<ReadEntryResponse>, Status> {
         let r = req.into_inner();
         let entry = react(&self.bookie, move |b| {
-            let entries = b.read(r.ledger_id, r.entry_id, 1)?;
-            entries
-                .into_iter()
-                .next()
-                .ok_or(Error::NotFound(r.ledger_id))
+            b.read_entry(r.ledger_id, r.entry_id)
         })
         .await?;
         Ok(Response::new(ReadEntryResponse {
@@ -227,7 +256,7 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         let max = r.max as usize;
         let entries = react(&self.bookie, move |b| {
-            b.read(r.ledger_id, r.from_entry_id, max)
+            b.read_entries(r.ledger_id, r.from_entry_id, max)
         })
         .await?;
         Ok(Response::new(ReadEntriesResponse {
@@ -240,13 +269,7 @@ impl BookieRpc for BookieService {
         req: Request<ListEntriesRequest>,
     ) -> Result<Response<ListEntriesResponse>, Status> {
         let r = req.into_inner();
-        let entry_ids = react(&self.bookie, move |b| {
-            Ok(b.read(r.ledger_id, 0, usize::MAX)?
-                .into_iter()
-                .map(|e| e.entry_id)
-                .collect::<Vec<_>>())
-        })
-        .await?;
+        let entry_ids = react(&self.bookie, move |b| b.list_entries(r.ledger_id)).await?;
         Ok(Response::new(ListEntriesResponse { entry_ids }))
     }
 
@@ -255,7 +278,11 @@ impl BookieRpc for BookieService {
         req: Request<FenceLedgerRequest>,
     ) -> Result<Response<FenceLedgerResponse>, Status> {
         let r = req.into_inner();
-        react(&self.bookie, move |b| b.fence(r.ledger_id)).await?;
+        require_key(&r.master_key)?;
+        react(&self.bookie, move |b| {
+            b.fence_ledger(r.ledger_id, &r.master_key)
+        })
+        .await?;
         Ok(Response::new(FenceLedgerResponse {}))
     }
 
@@ -263,10 +290,13 @@ impl BookieRpc for BookieService {
         &self,
         req: Request<SetExplicitLacRequest>,
     ) -> Result<Response<SetExplicitLacResponse>, Status> {
-        let _ = req;
-        Err(Status::unimplemented(
-            "SetExplicitLac not wired on M1 LocalBookie",
-        ))
+        let r = req.into_inner();
+        require_key(&r.master_key)?;
+        react(&self.bookie, move |b| {
+            b.set_explicit_lac(r.ledger_id, r.lac, &r.master_key)
+        })
+        .await?;
+        Ok(Response::new(SetExplicitLacResponse {}))
     }
 
     async fn read_last_confirmed(
@@ -274,7 +304,7 @@ impl BookieRpc for BookieService {
         req: Request<ReadLastConfirmedRequest>,
     ) -> Result<Response<ReadLastConfirmedResponse>, Status> {
         let r = req.into_inner();
-        let lac = react(&self.bookie, move |b| b.last_entry_id(r.ledger_id)).await?;
+        let lac = react(&self.bookie, move |b| b.read_last_confirmed(r.ledger_id)).await?;
         Ok(Response::new(ReadLastConfirmedResponse { lac }))
     }
 
@@ -301,7 +331,7 @@ impl BookieRpc for BookieService {
         req: Request<DeleteLedgerRequest>,
     ) -> Result<Response<DeleteLedgerResponse>, Status> {
         let r = req.into_inner();
-        react(&self.bookie, move |b| b.delete(r.ledger_id)).await?;
+        react(&self.bookie, move |b| b.delete_ledger(r.ledger_id)).await?;
         Ok(Response::new(DeleteLedgerResponse {}))
     }
 }

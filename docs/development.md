@@ -18,7 +18,7 @@ Payloads use `bytes::Bytes`. In-process client tests against `LocalBookie` must 
 
 ## 2. Durability and errors
 
-1. Before `addEntry` / `recoveryAdd` / `fence` returns Ok, that replica’s journal **must be fsynced**. Future group commit must not weaken this.
+1. Before `addEntry` / `recoveryAdd` / `fence` returns Ok, that replica’s journal **must be fsynced**. Group commit may coalesce forces; it must not weaken this.
 2. Same `(ledgerId, entryId)`: same payload → idempotent; different payload → `Conflict`.
 3. After fence, ordinary add fails; `recoveryAdd` is still allowed.
 4. Cookie (`bookie_id`) mismatch with `--bookie-id` → refuse to open.

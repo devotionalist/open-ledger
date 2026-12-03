@@ -16,6 +16,15 @@ pub enum Error {
     #[error("ledger {0} not found")]
     NotFound(u64),
 
+    /// Ledger exists but the entry id is absent.
+    #[error("ledger {ledger_id}: no such entry {entry_id}")]
+    NoSuchEntry {
+        /// Ledger id.
+        ledger_id: u64,
+        /// Missing entry id.
+        entry_id: u64,
+    },
+
     /// Ledger is fenced; writer must stop (treat like uncertain result upstream).
     #[error("ledger {0} is fenced")]
     Fenced(u64),
@@ -24,7 +33,20 @@ pub enum Error {
     #[error("ledger {0} is sealed")]
     Sealed(u64),
 
-    /// Entry id not the expected next id (gap / duplicate).
+    /// Master key mismatch.
+    #[error("ledger {0} unauthorized")]
+    Unauthorized(u64),
+
+    /// Same entry id with a different payload.
+    #[error("ledger {ledger_id}: conflict on entry {entry_id}")]
+    Conflict {
+        /// Ledger id.
+        ledger_id: u64,
+        /// Conflicting entry id.
+        entry_id: u64,
+    },
+
+    /// Entry id not the expected next id (gap / duplicate) — memory / contiguous paths.
     #[error("ledger {ledger_id}: bad entry id {got}, expected {expected}")]
     BadEntryId {
         /// Ledger id.

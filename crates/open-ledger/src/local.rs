@@ -1,90 +1,548 @@
-//! Local directory Bookie: Journal (WAL) + ledger entry files.
+//! Local directory Bookie: OLJ1 journal (group commit) + checkpoint + ledger dirs.
+//!
+//! Durability pipeline (design §5):
+//! `prepare` → journal append + **group** `sync_all` → ordered `apply` + write →
+//! entries **group** `sync_all` (adds) → ordered checkpoint.
+//! Ack returns only after journal force **and** (for adds) entries force cover the record,
+//! then checkpoint advances.
 //!
 //! Layout:
 //! ```text
 //! {root}/
 //!   bookie_id
-//!   journal/journal.log      # append-only WAL, fsynced on Append
-//!   ledgers/{ledgerId}/
-//!     meta.json
-//!     entries.bin            # length-prefixed records after journal ack
+//!   journal/journal.log
+//!   journal/checkpoint
+//!   ledgers/{ledgerId}/meta.json
+//!   ledgers/{ledgerId}/entries.bin
 //! ```
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 
+use crate::disk;
 use crate::error::{Error, Result};
+use crate::journal;
+use crate::state::{BookieState, Rec};
 use crate::store::LedgerStore;
-use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, LedgerState, Quorum};
+use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
-/// On-disk ledger metadata (`meta.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LedgerMetaFile {
-    /// Ledger this file belongs to.
-    ledger_id: LedgerId,
-    /// Replication parameters fixed at create.
-    quorum: Quorum,
-    /// Bookies holding this fragment.
-    ensemble: Ensemble,
-    /// Local open / fenced / closed state.
-    state: LedgerState,
-    /// Next expected contiguous [`EntryId`] for append.
-    next_entry_id: EntryId,
-    /// Highest stored entry id, or `-1` if empty.
-    last_entry_id: i64,
+/// Default master key used by the [`LedgerStore`] bridge (smoke / in-process).
+const LEDGER_STORE_KEY: &[u8] = b"ledger-store-key";
+
+/// Shared default delay for journal and entries group commit.
+const DEFAULT_BATCH_DELAY: Duration = Duration::from_millis(5);
+/// Shared default waiter threshold for journal and entries group commit.
+const DEFAULT_BATCH_MAX_RECORDS: usize = 64;
+
+fn validate_batch_max(kind: &str, max_records: usize) -> Result<()> {
+    if max_records == 0 {
+        return Err(Error::InvalidArgument(format!(
+            "{kind} max_records must be >= 1"
+        )));
+    }
+    Ok(())
 }
 
-/// Open ledger paths plus cached [`LedgerMetaFile`].
-struct LedgerHandle {
-    /// Cached metadata mirrored to `meta.json`.
-    meta: LedgerMetaFile,
-    /// Append-only entry log path.
-    entries_path: PathBuf,
-    /// JSON metadata path.
-    meta_path: PathBuf,
+/// Journal group-commit batching: wait up to `max_delay` or `max_records` waiters, then one force.
+///
+/// Ack still returns only after a `sync_all` covers that record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalBatch {
+    /// Max time to wait before forcing the current batch (`0` = force as soon as a flusher runs).
+    pub max_delay: Duration,
+    /// Force when at least this many waiters are pending (must be >= 1).
+    pub max_records: usize,
 }
 
-/// Single-node bookie with durable Journal.
+impl Default for JournalBatch {
+    fn default() -> Self {
+        Self {
+            // Enough to absorb concurrent RPC bursts without stacking solo-write latency too hard.
+            max_delay: DEFAULT_BATCH_DELAY,
+            max_records: DEFAULT_BATCH_MAX_RECORDS,
+        }
+    }
+}
+
+impl JournalBatch {
+    fn validated(self) -> Result<Self> {
+        validate_batch_max("journal", self.max_records)?;
+        Ok(self)
+    }
+}
+
+/// Entries (`entries.bin`) group-commit batching: separate knobs from [`JournalBatch`].
+///
+/// Ack still returns only after a `sync_all` covers that add's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntriesBatch {
+    /// Max time to wait before forcing the current batch (`0` = force as soon as a flusher runs).
+    pub max_delay: Duration,
+    /// Force when at least this many waiters are pending (must be >= 1).
+    pub max_records: usize,
+}
+
+impl Default for EntriesBatch {
+    fn default() -> Self {
+        Self {
+            max_delay: DEFAULT_BATCH_DELAY,
+            max_records: DEFAULT_BATCH_MAX_RECORDS,
+        }
+    }
+}
+
+impl EntriesBatch {
+    fn validated(self) -> Result<Self> {
+        validate_batch_max("entries", self.max_records)?;
+        Ok(self)
+    }
+}
+
+/// Shared force state for journal group commit.
+struct JournalForceState {
+    /// Bytes written to the journal file (logical end).
+    written_off: u64,
+    /// Highest offset known durable after `sync_all`.
+    forced_off: u64,
+    /// Waiters blocked in [`GroupJournal::append_force`].
+    waiters: usize,
+    /// A thread is currently running the batch wait + `sync_all`.
+    flushing: bool,
+    /// Sticky flush failure shared with waiters in the batch.
+    last_err: Option<String>,
+    #[cfg(test)]
+    force_count: u64,
+}
+
+/// Append-only journal with timed / count-based group commit.
+struct GroupJournal {
+    file: Mutex<File>,
+    force: Mutex<JournalForceState>,
+    cv: Condvar,
+    batch: JournalBatch,
+}
+
+impl GroupJournal {
+    fn open(path: &Path, start_off: u64, batch: JournalBatch) -> Result<Self> {
+        let batch = batch.validated()?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            force: Mutex::new(JournalForceState {
+                written_off: start_off,
+                forced_off: start_off,
+                waiters: 0,
+                flushing: false,
+                last_err: None,
+                #[cfg(test)]
+                force_count: 0,
+            }),
+            cv: Condvar::new(),
+            batch,
+        })
+    }
+
+    /// Append `bytes` and block until a `sync_all` covers `end_off`.
+    ///
+    /// Returns the journal end offset after this record (checkpoint candidate).
+    fn append_force(&self, bytes: &[u8]) -> Result<u64> {
+        let end_off = {
+            let mut f = self.file.lock().expect("journal file");
+            f.seek(SeekFrom::End(0))?;
+            f.write_all(bytes)?;
+            let end = f.stream_position()?;
+            let mut st = self.force.lock().expect("journal force");
+            st.written_off = end;
+            st.waiters += 1;
+            st.last_err = None;
+            if st.waiters >= self.batch.max_records {
+                // Wake the flusher early when the count threshold is hit.
+                self.cv.notify_all();
+            }
+            end
+        };
+
+        let mut st = self.force.lock().expect("journal force");
+        loop {
+            if let Some(msg) = st.last_err.clone() {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Err(Error::Io(std::io::Error::other(msg)));
+            }
+            if st.forced_off >= end_off {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Ok(end_off);
+            }
+            if st.flushing {
+                st = self.cv.wait(st).expect("journal cv");
+                continue;
+            }
+            st.flushing = true;
+            st = wait_batch_window(
+                st,
+                &self.cv,
+                self.batch.max_delay,
+                self.batch.max_records,
+                |s| s.waiters,
+                |s| s.forced_off >= end_off || s.last_err.is_some(),
+            );
+            if st.forced_off >= end_off || st.last_err.is_some() {
+                st.flushing = false;
+                self.cv.notify_all();
+                continue;
+            }
+            let sync_to = st.written_off;
+            drop(st);
+            let sync_res = {
+                let f = self.file.lock().expect("journal file");
+                f.sync_all()
+            };
+            st = self.force.lock().expect("journal force");
+            st.flushing = false;
+            match sync_res {
+                Ok(()) => {
+                    st.forced_off = sync_to;
+                    #[cfg(test)]
+                    {
+                        st.force_count += 1;
+                    }
+                }
+                Err(e) => {
+                    st.last_err = Some(e.to_string());
+                }
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    /// Best-effort final force (graceful shutdown).
+    fn force_all(&self) -> Result<()> {
+        let sync_to = {
+            let st = self.force.lock().expect("journal force");
+            if st.forced_off >= st.written_off {
+                return Ok(());
+            }
+            st.written_off
+        };
+        {
+            let f = self.file.lock().expect("journal file");
+            f.sync_all()?;
+        }
+        let mut st = self.force.lock().expect("journal force");
+        st.forced_off = sync_to.max(st.forced_off);
+        #[cfg(test)]
+        {
+            st.force_count += 1;
+        }
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn force_count(&self) -> u64 {
+        self.force.lock().expect("journal force").force_count
+    }
+}
+
+/// Shared force state for entries.bin group commit.
+struct EntriesForceState {
+    /// Paths written since the last completed force.
+    dirty: HashSet<PathBuf>,
+    /// Monotonic ticket assigned when a waiter registers.
+    next_ticket: u64,
+    /// Highest ticket covered by a completed force.
+    forced_ticket: u64,
+    waiters: usize,
+    flushing: bool,
+    last_err: Option<String>,
+    #[cfg(test)]
+    force_count: u64,
+}
+
+/// Timed / count-based group `sync_all` over dirty `entries.bin` paths.
+struct GroupEntries {
+    force: Mutex<EntriesForceState>,
+    cv: Condvar,
+    batch: EntriesBatch,
+}
+
+impl GroupEntries {
+    fn new(batch: EntriesBatch) -> Result<Self> {
+        let batch = batch.validated()?;
+        Ok(Self {
+            force: Mutex::new(EntriesForceState {
+                dirty: HashSet::new(),
+                next_ticket: 0,
+                forced_ticket: 0,
+                waiters: 0,
+                flushing: false,
+                last_err: None,
+                #[cfg(test)]
+                force_count: 0,
+            }),
+            cv: Condvar::new(),
+            batch,
+        })
+    }
+
+    /// Register `path` as dirty and block until a force covers this waiter's ticket.
+    fn force_path(&self, path: &Path) -> Result<()> {
+        let ticket = {
+            let mut st = self.force.lock().expect("entries force");
+            st.dirty.insert(path.to_path_buf());
+            st.next_ticket += 1;
+            let ticket = st.next_ticket;
+            st.waiters += 1;
+            st.last_err = None;
+            if st.waiters >= self.batch.max_records {
+                self.cv.notify_all();
+            }
+            ticket
+        };
+
+        let mut st = self.force.lock().expect("entries force");
+        loop {
+            if let Some(msg) = st.last_err.clone() {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Err(Error::Io(std::io::Error::other(msg)));
+            }
+            if st.forced_ticket >= ticket {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Ok(());
+            }
+            if st.flushing {
+                st = self.cv.wait(st).expect("entries cv");
+                continue;
+            }
+            st.flushing = true;
+            st = wait_batch_window(
+                st,
+                &self.cv,
+                self.batch.max_delay,
+                self.batch.max_records,
+                |s| s.waiters,
+                |s| s.forced_ticket >= ticket || s.last_err.is_some(),
+            );
+            if st.forced_ticket >= ticket || st.last_err.is_some() {
+                st.flushing = false;
+                self.cv.notify_all();
+                continue;
+            }
+            let paths: Vec<PathBuf> = st.dirty.drain().collect();
+            let sync_to = st.next_ticket;
+            drop(st);
+            let sync_res: Result<()> = paths
+                .iter()
+                .try_for_each(|p| disk::sync_file_and_parent(p));
+            st = self.force.lock().expect("entries force");
+            st.flushing = false;
+            match sync_res {
+                Ok(()) => {
+                    st.forced_ticket = sync_to;
+                    #[cfg(test)]
+                    {
+                        st.force_count += 1;
+                    }
+                }
+                Err(e) => {
+                    // Re-queue failed paths so a later force can retry.
+                    st.dirty.extend(paths);
+                    st.last_err = Some(e.to_string());
+                }
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    /// Best-effort final force of remaining dirty entry files (graceful shutdown).
+    fn force_all(&self) -> Result<()> {
+        let paths = {
+            let mut st = self.force.lock().expect("entries force");
+            if st.dirty.is_empty() {
+                return Ok(());
+            }
+            st.dirty.drain().collect::<Vec<_>>()
+        };
+        for p in &paths {
+            disk::sync_file_and_parent(p)?;
+        }
+        let mut st = self.force.lock().expect("entries force");
+        st.forced_ticket = st.next_ticket;
+        #[cfg(test)]
+        {
+            st.force_count += 1;
+        }
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn force_count(&self) -> u64 {
+        self.force.lock().expect("entries force").force_count
+    }
+}
+
+/// Wait up to `max_delay` or until `max_records` waiters / `done`, then return the guard.
+fn wait_batch_window<'a, T>(
+    mut st: MutexGuard<'a, T>,
+    cv: &Condvar,
+    max_delay: Duration,
+    max_records: usize,
+    waiters: impl Fn(&T) -> usize,
+    done: impl Fn(&T) -> bool,
+) -> MutexGuard<'a, T> {
+    let deadline = Instant::now() + max_delay;
+    while waiters(&st) < max_records {
+        let now = Instant::now();
+        if now >= deadline || max_delay.is_zero() {
+            break;
+        }
+        let (guard, _) = cv
+            .wait_timeout(st, deadline.saturating_duration_since(now))
+            .expect("batch cv");
+        st = guard;
+        if done(&st) {
+            break;
+        }
+    }
+    st
+}
+
+/// In-order cursor for journal-offset ordered phases (apply+write, or checkpoint).
+struct CommitState {
+    /// Next journal offset that may run this phase.
+    next_off: u64,
+}
+
+/// Block until this journal offset owns the ordered commit phase.
+fn wait_commit_turn<'a>(
+    lock: &'a Mutex<CommitState>,
+    cv: &Condvar,
+    start_off: u64,
+) -> MutexGuard<'a, CommitState> {
+    let mut g = lock.lock().expect("commit");
+    while g.next_off != start_off {
+        g = cv.wait(g).expect("commit cv");
+    }
+    g
+}
+
+/// Single-node bookie with durable OLJ1 journal and group commit.
 pub struct LocalBookie {
-    /// Bookie data directory root.
     root: PathBuf,
-    /// Identity written to `bookie_id` on open.
     bookie_id: BookieId,
-    /// Append-only WAL; fsynced on each append.
-    journal: Mutex<File>,
-    /// In-memory index of loaded ledger handles (open, fenced, or closed).
-    ledgers: Mutex<std::collections::HashMap<LedgerId, LedgerHandle>>,
+    state: Mutex<BookieState>,
+    journal: GroupJournal,
+    entries: GroupEntries,
+    /// Serialize apply + disk write (no entries fsync) in journal-offset order.
+    apply: Mutex<CommitState>,
+    apply_cv: Condvar,
+    /// Serialize checkpoint after data durability, in journal-offset order.
+    ckpt: Mutex<CommitState>,
+    ckpt_cv: Condvar,
 }
 
 impl LocalBookie {
-    /// Open or create a bookie data directory.
+    /// Open or create a bookie data directory with default journal + entries batching (5ms / 64).
     pub fn open(root: impl AsRef<Path>, bookie_id: impl Into<BookieId>) -> Result<Self> {
+        Self::open_with_batch(
+            root,
+            bookie_id,
+            JournalBatch::default(),
+            EntriesBatch::default(),
+        )
+    }
+
+    /// Open with explicit journal and entries group-commit batching (independent knobs).
+    pub fn open_with_batch(
+        root: impl AsRef<Path>,
+        bookie_id: impl Into<BookieId>,
+        journal_batch: JournalBatch,
+        entries_batch: EntriesBatch,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let bookie_id = bookie_id.into();
         fs::create_dir_all(root.join("journal"))?;
         fs::create_dir_all(root.join("ledgers"))?;
-        fs::write(root.join("bookie_id"), bookie_id.as_bytes())?;
+
+        let cookie_path = root.join("bookie_id");
+        if cookie_path.exists() {
+            let existing = fs::read_to_string(&cookie_path)?;
+            if existing.trim() != bookie_id {
+                return Err(Error::InvalidArgument(format!(
+                    "bookie_id cookie mismatch: dir has {existing:?}, process is {bookie_id:?}"
+                )));
+            }
+        } else {
+            fs::write(&cookie_path, bookie_id.as_bytes())?;
+        }
 
         let journal_path = root.join("journal").join("journal.log");
-        let journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&journal_path)?;
+        let mut buf = if journal_path.exists() {
+            fs::read(&journal_path)?
+        } else {
+            Vec::new()
+        };
+        let scanned = journal::scan(&buf)?;
+        if scanned.torn_tail {
+            buf.truncate(scanned.good_len as usize);
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&journal_path)?;
+            f.set_len(scanned.good_len)?;
+            f.sync_all()?;
+        }
+        let good_len = scanned.good_len;
 
-        let mut bookie = Self {
+        let mut state = disk::load_ledgers(&root)?;
+        let checkpoint = disk::read_checkpoint(&root)?;
+        if checkpoint > good_len {
+            return Err(Error::Codec(format!(
+                "checkpoint {checkpoint} exceeds journal length {good_len}"
+            )));
+        }
+        let mut replayed = false;
+        for (off, rec) in &scanned.records {
+            if *off < checkpoint {
+                continue;
+            }
+            state.apply(rec.clone())?;
+            replayed = true;
+        }
+        if replayed {
+            disk::rebuild_ledgers(&root, &state)?;
+            disk::write_checkpoint(&root, good_len)?;
+        }
+
+        let journal = GroupJournal::open(&journal_path, good_len, journal_batch)?;
+        let entries = GroupEntries::new(entries_batch)?;
+        Ok(Self {
             root,
             bookie_id,
-            journal: Mutex::new(journal),
-            ledgers: Mutex::new(std::collections::HashMap::new()),
-        };
-        bookie.load_existing()?;
-        Ok(bookie)
+            state: Mutex::new(state),
+            journal,
+            entries,
+            apply: Mutex::new(CommitState {
+                next_off: good_len,
+            }),
+            apply_cv: Condvar::new(),
+            ckpt: Mutex::new(CommitState {
+                next_off: good_len,
+            }),
+            ckpt_cv: Condvar::new(),
+        })
     }
 
     /// This bookie's id.
@@ -92,124 +550,225 @@ impl LocalBookie {
         &self.bookie_id
     }
 
-    /// Whether the ledger is in [`LedgerState::Fenced`].
+    /// Whether the ledger is fenced on this bookie.
     pub fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
-        let g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        Ok(handle.meta.state == LedgerState::Fenced)
+        self.state.lock().expect("state").is_fenced(ledger_id)
     }
 
-    /// Last entry id stored locally, or `-1`.
+    /// Highest stored entry id, or `-1`.
     pub fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
-        let g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        Ok(handle.meta.last_entry_id)
+        self.state.lock().expect("state").last_entry_id(ledger_id)
     }
 
-    /// Best-effort durable flush before process exit (journal `sync_all`).
-    ///
-    /// Hot-path appends already fsync; this covers a final barrier for graceful shutdown.
+    /// `max(explicit LAC, piggyback LAC of highest entry)`, or `-1`.
+    pub fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
+        self.state
+            .lock()
+            .expect("state")
+            .read_last_confirmed(ledger_id)
+    }
+
+    /// Best-effort journal + entries force before process exit.
     pub fn flush(&self) -> Result<()> {
-        let j = self.journal.lock().expect("journal");
-        j.sync_all()?;
+        self.journal.force_all()?;
+        self.entries.force_all()
+    }
+
+    /// Create ledger storage. Same master key is idempotent.
+    pub fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+        self.mutate(Rec::Create {
+            ledger_id,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Normal add. Fails when fenced.
+    pub fn add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<()> {
+        self.mutate(Rec::Add {
+            ledger_id,
+            entry_id,
+            lac,
+            payload,
+            recovery: false,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Recovery add. Allowed after fence.
+    pub fn recovery_add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<()> {
+        self.mutate(Rec::Add {
+            ledger_id,
+            entry_id,
+            lac,
+            payload,
+            recovery: true,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Persist fence. Unknown ledger is created already fenced.
+    pub fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+        self.mutate(Rec::Fence {
+            ledger_id,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Persist explicit LAC. Rejected once fenced.
+    pub fn set_explicit_lac(&self, ledger_id: LedgerId, lac: i64, master_key: &[u8]) -> Result<()> {
+        self.mutate(Rec::ExplicitLac {
+            ledger_id,
+            lac,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Drop this bookie's copy of the ledger.
+    pub fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+        self.mutate(Rec::Delete { ledger_id })
+    }
+
+    /// Read one entry.
+    pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+        self.state
+            .lock()
+            .expect("state")
+            .read_entry(ledger_id, entry_id)
+    }
+
+    /// Entries with `entry_id >= from`, gaps skipped, at most `max`.
+    pub fn read_entries(
+        &self,
+        ledger_id: LedgerId,
+        from_entry_id: EntryId,
+        max: usize,
+    ) -> Result<Vec<Entry>> {
+        self.state
+            .lock()
+            .expect("state")
+            .read_entries(ledger_id, from_entry_id, max)
+    }
+
+    /// Entry ids stored here, ascending.
+    pub fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+        self.state.lock().expect("state").list_entries(ledger_id)
+    }
+
+    fn mutate(&self, rec: Rec) -> Result<()> {
+        {
+            let state = self.state.lock().expect("state");
+            if !state.prepare(&rec)? {
+                return Ok(());
+            }
+        }
+
+        let encoded = journal::encode(&rec)?;
+        let rec_len = encoded.len() as u64;
+        let end_off = self.journal.append_force(&encoded)?;
+        let start_off = end_off - rec_len;
+
+        // Phase 1: ordered apply + write (entries without fsync; meta already durable).
+        // Always advance the cursor so an apply/write failure cannot stall later waiters.
+        let entries_path = {
+            let mut apply = wait_commit_turn(&self.apply, &self.apply_cv, start_off);
+            let path_res = self.apply_and_persist(&rec);
+            apply.next_off = end_off;
+            self.apply_cv.notify_all();
+            path_res?
+        };
+
+        // Phase 2: group-commit entries.bin (concurrent waiters coalesce).
+        let entries_res = entries_path.map_or(Ok(()), |path| self.entries.force_path(&path));
+
+        // Phase 3: ordered checkpoint after data durability.
+        // Always advance the cursor so a force failure cannot stall later waiters.
+        {
+            let mut ckpt = wait_commit_turn(&self.ckpt, &self.ckpt_cv, start_off);
+            let ckpt_res = match &entries_res {
+                Ok(()) => disk::write_checkpoint(&self.root, end_off),
+                Err(_) => Ok(()),
+            };
+            ckpt.next_off = end_off;
+            self.ckpt_cv.notify_all();
+            entries_res.and(ckpt_res)?;
+        }
         Ok(())
     }
 
-    /// Load every `ledgers/{id}/meta.json` into the in-memory map.
-    fn load_existing(&mut self) -> Result<()> {
-        let ledgers_dir = self.root.join("ledgers");
-        for ent in fs::read_dir(&ledgers_dir)? {
-            let ent = ent?;
-            if !ent.file_type()?.is_dir() {
-                continue;
+    /// Apply `rec` to memory then write ledger disk (no entries `sync_all`).
+    fn apply_and_persist(&self, rec: &Rec) -> Result<Option<PathBuf>> {
+        {
+            let mut state = self.state.lock().expect("state");
+            state.apply(rec.clone())?;
+        }
+        self.persist_write(rec)
+    }
+
+    /// Write ledger disk without entries `sync_all`. Returns path to force for adds.
+    fn persist_write(&self, rec: &Rec) -> Result<Option<PathBuf>> {
+        match rec {
+            Rec::Create { ledger_id, .. }
+            | Rec::Fence { ledger_id, .. }
+            | Rec::ExplicitLac { ledger_id, .. } => {
+                let state = self.state.lock().expect("state");
+                let led = state
+                    .get(*ledger_id)
+                    .ok_or(Error::NotFound(*ledger_id))?;
+                disk::persist_meta(&self.root, *ledger_id, led)?;
+                Ok(None)
             }
-            let name = ent.file_name();
-            let Some(id_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(ledger_id) = id_str.parse::<LedgerId>() else {
-                continue;
-            };
-            let meta_path = ent.path().join("meta.json");
-            let entries_path = ent.path().join("entries.bin");
-            let raw = fs::read_to_string(&meta_path)?;
-            let meta: LedgerMetaFile =
-                serde_json::from_str(&raw).map_err(|e| Error::Codec(e.to_string()))?;
-            self.ledgers.lock().expect("ledgers").insert(
+            Rec::Add {
                 ledger_id,
-                LedgerHandle {
-                    meta,
-                    entries_path,
-                    meta_path,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    /// Atomically rewrite `meta.json` via a temp file rename.
-    fn persist_meta(handle: &LedgerHandle) -> Result<()> {
-        let raw =
-            serde_json::to_string_pretty(&handle.meta).map_err(|e| Error::Codec(e.to_string()))?;
-        let tmp = handle.meta_path.with_extension("json.tmp");
-        fs::write(&tmp, raw)?;
-        fs::rename(&tmp, &handle.meta_path)?;
-        Ok(())
-    }
-
-    /// Append one WAL record (`OJNL` + ids + lac + payload) and `sync_all`.
-    fn journal_append(&self, entry: &Entry) -> Result<()> {
-        let mut j = self.journal.lock().expect("journal");
-        let payload_len = entry.payload.len() as u32;
-        j.write_all(b"OJNL")?;
-        j.write_all(&entry.ledger_id.to_le_bytes())?;
-        j.write_all(&entry.entry_id.to_le_bytes())?;
-        j.write_all(&entry.lac.to_le_bytes())?;
-        j.write_all(&payload_len.to_le_bytes())?;
-        j.write_all(&entry.payload)?;
-        j.sync_all()?;
-        Ok(())
-    }
-
-    /// Append one length-prefixed entry to `entries.bin` and fsync.
-    fn entries_append(path: &Path, entry: &Entry) -> Result<()> {
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-        let payload_len = entry.payload.len() as u32;
-        f.write_all(&entry.entry_id.to_le_bytes())?;
-        f.write_all(&entry.lac.to_le_bytes())?;
-        f.write_all(&payload_len.to_le_bytes())?;
-        f.write_all(&entry.payload)?;
-        f.sync_all()?;
-        Ok(())
-    }
-
-    /// Scan `entries.bin` from `from`, returning up to `max` entries.
-    fn entries_read(path: &Path, ledger_id: LedgerId, from: EntryId, max: usize) -> Result<Vec<Entry>> {
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let mut f = File::open(path)?;
-        let mut out = Vec::new();
-        loop {
-            let mut hdr = [0u8; 20]; // entry_id u64 + lac i64 + len u32 = 20
-            match f.read_exact(&mut hdr) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
+                entry_id,
+                ..
+            } => {
+                let state = self.state.lock().expect("state");
+                let entry = state
+                    .get(*ledger_id)
+                    .and_then(|l| l.entries.get(entry_id))
+                    .cloned()
+                    .ok_or(Error::NotFound(*ledger_id))?;
+                let path = disk::append_entry_write(&self.root, *ledger_id, &entry)?;
+                Ok(Some(path))
             }
-            let entry_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-            let lac = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            let len = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
-            let mut payload = vec![0u8; len];
-            f.read_exact(&mut payload)?;
-            if entry_id >= from {
-                out.push(Entry::new(ledger_id, entry_id, lac, Bytes::from(payload)));
-                if out.len() >= max {
-                    break;
-                }
+            Rec::Delete { ledger_id } => {
+                disk::remove_ledger_dir(&self.root, *ledger_id)?;
+                Ok(None)
             }
         }
-        Ok(out)
+    }
+
+    fn master_key_for(&self, ledger_id: LedgerId) -> Result<Vec<u8>> {
+        let state = self.state.lock().expect("state");
+        Ok(state
+            .get(ledger_id)
+            .ok_or(Error::NotFound(ledger_id))?
+            .master_key
+            .clone())
+    }
+
+    #[cfg(test)]
+    fn journal_force_count(&self) -> u64 {
+        self.journal.force_count()
+    }
+
+    #[cfg(test)]
+    fn entries_force_count(&self) -> u64 {
+        self.entries.force_count()
     }
 }
 
@@ -225,9 +784,7 @@ impl LedgerStore for LocalBookie {
             .validate()
             .map_err(|e| Error::InvalidArgument(e.into()))?;
         if this_bookie != &self.bookie_id {
-            return Err(Error::InvalidArgument(
-                "this_bookie mismatch".into(),
-            ));
+            return Err(Error::InvalidArgument("this_bookie mismatch".into()));
         }
         if !ensemble.iter().any(|b| b == this_bookie) {
             return Err(Error::InvalidArgument(
@@ -239,32 +796,7 @@ impl LedgerStore for LocalBookie {
                 "ensemble len must equal E".into(),
             ));
         }
-
-        let mut g = self.ledgers.lock().expect("ledgers");
-        if g.contains_key(&ledger_id) {
-            return Err(Error::AlreadyExists(ledger_id));
-        }
-
-        let dir = self.root.join("ledgers").join(ledger_id.to_string());
-        fs::create_dir_all(&dir)?;
-        let meta_path = dir.join("meta.json");
-        let entries_path = dir.join("entries.bin");
-        let meta = LedgerMetaFile {
-            ledger_id,
-            quorum,
-            ensemble,
-            state: LedgerState::Open,
-            next_entry_id: 0,
-            last_entry_id: -1,
-        };
-        let handle = LedgerHandle {
-            meta,
-            entries_path,
-            meta_path,
-        };
-        Self::persist_meta(&handle)?;
-        g.insert(ledger_id, handle);
-        Ok(())
+        self.create_ledger(ledger_id, LEDGER_STORE_KEY)
     }
 
     fn append(
@@ -274,124 +806,275 @@ impl LedgerStore for LocalBookie {
         lac: i64,
         payload: Bytes,
     ) -> Result<()> {
-        let entry = Entry::new(ledger_id, entry_id, lac, payload);
-
-        // Validate under lock, then Journal fsync (durability barrier), then ledger file.
-        {
-            let g = self.ledgers.lock().expect("ledgers");
-            let handle = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-            match handle.meta.state {
-                LedgerState::Fenced => return Err(Error::Fenced(ledger_id)),
-                LedgerState::Closed => return Err(Error::Sealed(ledger_id)),
-                LedgerState::Open => {}
-            }
-            if entry_id != handle.meta.next_entry_id {
-                return Err(Error::BadEntryId {
-                    ledger_id,
-                    expected: handle.meta.next_entry_id,
-                    got: entry_id,
-                });
-            }
-        }
-
-        self.journal_append(&entry)?;
-
-        let mut g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        // Re-check after journal (fence may have raced).
-        match handle.meta.state {
-            LedgerState::Fenced => return Err(Error::Fenced(ledger_id)),
-            LedgerState::Closed => return Err(Error::Sealed(ledger_id)),
-            LedgerState::Open => {}
-        }
-        if entry_id != handle.meta.next_entry_id {
-            return Err(Error::BadEntryId {
-                ledger_id,
-                expected: handle.meta.next_entry_id,
-                got: entry_id,
-            });
-        }
-
-        Self::entries_append(&handle.entries_path, &entry)?;
-        handle.meta.next_entry_id = entry_id + 1;
-        handle.meta.last_entry_id = entry_id as i64;
-        Self::persist_meta(handle)?;
-        Ok(())
+        let key = self.master_key_for(ledger_id)?;
+        self.add_entry(ledger_id, entry_id, lac, payload, &key)
     }
 
     fn fence(&self, ledger_id: LedgerId) -> Result<()> {
-        let mut g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        if handle.meta.state == LedgerState::Closed {
-            return Ok(());
-        }
-        handle.meta.state = LedgerState::Fenced;
-        Self::persist_meta(handle)?;
-        Ok(())
+        let key = self.master_key_for(ledger_id)?;
+        self.fence_ledger(ledger_id, &key)
     }
 
     fn recover(&self, ledger_id: LedgerId) -> Result<i64> {
-        let mut g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        if handle.meta.state != LedgerState::Closed {
-            handle.meta.state = LedgerState::Closed;
-            Self::persist_meta(handle)?;
-        }
-        Ok(handle.meta.last_entry_id)
+        let key = self.master_key_for(ledger_id)?;
+        self.fence_ledger(ledger_id, &key)?;
+        self.last_entry_id(ledger_id)
     }
 
     fn close(&self, ledger_id: LedgerId, last_entry_id: i64) -> Result<()> {
-        let mut g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        if last_entry_id < -1 || last_entry_id > handle.meta.last_entry_id {
+        let last = self.last_entry_id(ledger_id)?;
+        if last_entry_id < -1 || last_entry_id > last {
             return Err(Error::InvalidArgument(
                 "last_entry_id out of range".into(),
             ));
         }
-        handle.meta.last_entry_id = last_entry_id;
-        handle.meta.state = LedgerState::Closed;
-        Self::persist_meta(handle)?;
         Ok(())
     }
 
     fn read(&self, ledger_id: LedgerId, from_entry_id: EntryId, max: usize) -> Result<Vec<Entry>> {
-        let g = self.ledgers.lock().expect("ledgers");
-        let handle = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
-        Self::entries_read(&handle.entries_path, ledger_id, from_entry_id, max)
+        self.read_entries(ledger_id, from_entry_id, max)
     }
 
     fn delete(&self, ledger_id: LedgerId) -> Result<()> {
-        let mut g = self.ledgers.lock().expect("ledgers");
-        if g.remove(&ledger_id).is_none() {
-            return Err(Error::NotFound(ledger_id));
-        }
-        let dir = self.root.join("ledgers").join(ledger_id.to_string());
-        if dir.exists() {
-            fs::remove_dir_all(dir)?;
-        }
-        Ok(())
+        self.delete_ledger(ledger_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use tempfile::tempdir;
+
+    fn sync_batches() -> (JournalBatch, EntriesBatch) {
+        (
+            JournalBatch {
+                max_delay: Duration::ZERO,
+                max_records: 1,
+            },
+            EntriesBatch {
+                max_delay: Duration::ZERO,
+                max_records: 1,
+            },
+        )
+    }
+
+    fn open_sync(dir: &Path, id: impl Into<BookieId>) -> LocalBookie {
+        let (j, e) = sync_batches();
+        LocalBookie::open_with_batch(dir, id, j, e).unwrap()
+    }
 
     #[test]
     fn journal_durable_append_and_reopen() {
         let dir = tempdir().unwrap();
         let id = "b0".to_string();
+        let key = b"secret";
         {
-            let b = LocalBookie::open(dir.path(), id.clone()).unwrap();
-            b.create(7, Quorum::ONE, vec![id.clone()], &id).unwrap();
-            b.append(7, 0, -1, Bytes::from_static(b"hello")).unwrap();
-            b.append(7, 1, 0, Bytes::from_static(b"world")).unwrap();
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(7, key).unwrap();
+            b.add_entry(7, 0, -1, Bytes::from_static(b"hello"), key)
+                .unwrap();
+            b.add_entry(7, 1, 0, Bytes::from_static(b"world"), key)
+                .unwrap();
         }
-        let b = LocalBookie::open(dir.path(), id).unwrap();
-        let got = b.read(7, 0, 10).unwrap();
+        let b = open_sync(dir.path(), id);
+        let got = b.read_entries(7, 0, 10).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].payload.as_ref(), b"hello");
-        assert_eq!(b.recover(7).unwrap(), 1);
+        assert_eq!(b.last_entry_id(7).unwrap(), 1);
+    }
+
+    #[test]
+    fn reopen_and_replay_from_journal_alone() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let key = b"k";
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(1, key).unwrap();
+            b.add_entry(1, 0, -1, Bytes::from_static(b"a"), key)
+                .unwrap();
+            b.fence_ledger(1, key).unwrap();
+            assert!(matches!(
+                b.set_explicit_lac(1, 0, key),
+                Err(Error::Fenced(1))
+            ));
+            b.recovery_add_entry(1, 5, 0, Bytes::from_static(b"tail"), key)
+                .unwrap();
+            b.flush().unwrap();
+        }
+        // Crash after journal force, before checkpoint caught storage: wipe ledgers + reset ckpt.
+        let ledgers = dir.path().join("ledgers");
+        if ledgers.exists() {
+            fs::remove_dir_all(&ledgers).unwrap();
+        }
+        fs::create_dir_all(&ledgers).unwrap();
+        fs::write(dir.path().join("journal").join("checkpoint"), 0u64.to_le_bytes()).unwrap();
+
+        let b = open_sync(dir.path(), id);
+        assert!(b.is_fenced(1).unwrap());
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"a");
+        assert_eq!(b.read_entry(1, 5).unwrap().payload.as_ref(), b"tail");
+    }
+
+    #[test]
+    fn torn_journal_tail_is_truncated() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let key = b"k";
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(1, key).unwrap();
+            b.add_entry(1, 0, -1, Bytes::from_static(b"ok"), key)
+                .unwrap();
+            b.flush().unwrap();
+        }
+        let jpath = dir.path().join("journal").join("journal.log");
+        {
+            let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+            f.write_all(&[0x4f, 0x4c, 0x4a, 0x31, 0xff]).unwrap(); // partial OLJ1
+        }
+        let b = open_sync(dir.path(), id);
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"ok");
+        b.add_entry(1, 1, 0, Bytes::from_static(b"more"), key)
+            .unwrap();
+    }
+
+    #[test]
+    fn delete_survives_replay() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let key = b"k";
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(3, key).unwrap();
+            b.add_entry(3, 0, -1, Bytes::from_static(b"x"), key)
+                .unwrap();
+            b.delete_ledger(3).unwrap();
+            b.flush().unwrap();
+        }
+        fs::remove_dir_all(dir.path().join("ledgers")).unwrap();
+        fs::create_dir_all(dir.path().join("ledgers")).unwrap();
+        fs::write(dir.path().join("journal").join("checkpoint"), 0u64.to_le_bytes()).unwrap();
+        let b = open_sync(dir.path(), id);
+        assert!(matches!(b.read_entries(3, 0, 1), Err(Error::NotFound(3))));
+    }
+
+    #[test]
+    fn group_commit_coalesces_forces() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let b = Arc::new(
+            LocalBookie::open_with_batch(
+                dir.path(),
+                id,
+                JournalBatch::default(),
+                EntriesBatch::default(),
+            )
+            .unwrap(),
+        );
+        let n = 16usize;
+        // Pre-create so the timed batch only covers concurrent adds.
+        for i in 0..n {
+            let key = format!("k{i}").into_bytes();
+            b.create_ledger(i as u64 + 1, &key).unwrap();
+        }
+        let j_before = b.journal_force_count();
+        let e_before = b.entries_force_count();
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let b = Arc::clone(&b);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let key = format!("k{i}").into_bytes();
+                barrier.wait();
+                b.add_entry(i as u64 + 1, 0, -1, Bytes::from(vec![i as u8]), &key)
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let add_journal = b.journal_force_count() - j_before;
+        let add_entries = b.entries_force_count() - e_before;
+        assert!(
+            add_journal < n as u64,
+            "expected journal coalescing: add_forces={add_journal} threads={n}"
+        );
+        assert!(
+            add_entries < n as u64,
+            "expected entries coalescing: add_forces={add_entries} threads={n}"
+        );
+        for i in 0..n {
+            let got = b.read_entry(i as u64 + 1, 0).unwrap();
+            assert_eq!(got.payload.as_ref(), &[i as u8]);
+        }
+    }
+
+    #[test]
+    fn group_commit_forces_at_max_records() {
+        let dir = tempdir().unwrap();
+        // Fast creates (no delay), then concurrent adds with a high delay so
+        // only max_records can release the flusher promptly.
+        {
+            let (j, e) = sync_batches();
+            let b = LocalBookie::open_with_batch(dir.path(), "b0", j, e).unwrap();
+            let n = 8usize;
+            for i in 0..n {
+                let key = format!("k{i}").into_bytes();
+                b.create_ledger(i as u64 + 1, &key).unwrap();
+            }
+        }
+        let n = 8usize;
+        let journal = JournalBatch {
+            max_delay: Duration::from_secs(30),
+            max_records: 4,
+        };
+        let entries = EntriesBatch {
+            max_delay: Duration::from_secs(30),
+            max_records: 4,
+        };
+        let b = Arc::new(LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap());
+        let j_before = b.journal_force_count();
+        let e_before = b.entries_force_count();
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let b = Arc::clone(&b);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let key = format!("k{i}").into_bytes();
+                barrier.wait();
+                b.add_entry(i as u64 + 1, 0, -1, Bytes::from(vec![i as u8]), &key)
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let add_journal = b.journal_force_count() - j_before;
+        let add_entries = b.entries_force_count() - e_before;
+        assert!(
+            add_journal <= (n as u64).div_ceil(4) + 1,
+            "expected count-triggered journal batches: add_forces={add_journal}"
+        );
+        assert!(
+            add_entries <= (n as u64).div_ceil(4) + 1,
+            "expected count-triggered entries batches: add_forces={add_entries}"
+        );
+    }
+
+    #[test]
+    fn cookie_mismatch_refuses_open() {
+        let dir = tempdir().unwrap();
+        open_sync(dir.path(), "b0");
+        let (j, e) = sync_batches();
+        match LocalBookie::open_with_batch(dir.path(), "b1", j, e) {
+            Err(Error::InvalidArgument(_)) => {}
+            Err(err) => panic!("expected InvalidArgument, got {err}"),
+            Ok(_) => panic!("expected cookie mismatch error"),
+        }
     }
 }

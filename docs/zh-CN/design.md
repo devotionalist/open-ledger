@@ -138,18 +138,18 @@ body.tag:
 
 ```text
 prepare（内存校验）
-→ journal 追加并 fsync
-→ 应用到内存
-→ 按记录类型更新 ledger 目录：
+→ journal 追加 + group fsync
+→ 有序应用到内存并写 ledger 目录：
      create / fence / explicit LAC → 写 meta.json（必要时建空 entries.bin）
-     add → 向 entries.bin 追加一条记录并 fsync（不重写整文件）
+     add → 向 entries.bin 追加一条记录（此时尚未 fsync）
      delete → 删目录
-→ 把 checkpoint 推进到 journal 末尾
+→ add：entries.bin group fsync（脏文件）
+→ 有序把 checkpoint 推进过该 journal 记录
 ```
 
 因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 之前崩溃，重启从旧 checkpoint 回放；add / fence / delete 的回放是幂等的。删掉 `ledgers/` 并把 checkpoint 置 0，只靠 journal 可以重建；打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin`（整理），热路径禁止这么做。
 
-当前实现是 **每条 journal 记录一次 fsync**，entry 追加也是每条 fsync。以后可以做 group commit，但 ack 之前 journal 必须已经 fsync，这条不能放宽。
+Journal 与 `entries.bin` 各自做 **group commit**，参数**独立**：waiter 攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**）后一次 `sync_all`；每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
 `entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
 

@@ -65,8 +65,12 @@ pub(crate) fn persist_meta(root: &Path, ledger_id: LedgerId, led: &LedgerMem) ->
     Ok(())
 }
 
-/// Append one entry record and fsync. Does not rewrite prior records.
-pub(crate) fn append_entry(root: &Path, ledger_id: LedgerId, entry: &Entry) -> Result<()> {
+/// Append one entry record without fsync. Returns the entries file path for later group force.
+pub(crate) fn append_entry_write(
+    root: &Path,
+    ledger_id: LedgerId,
+    entry: &Entry,
+) -> Result<PathBuf> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("entries.bin");
@@ -78,7 +82,12 @@ pub(crate) fn append_entry(root: &Path, ledger_id: LedgerId, entry: &Entry) -> R
         .open(&path)?;
     let rec = encode_entry_record(entry)?;
     f.write_all(&rec)?;
-    f.sync_all()?;
+    Ok(path)
+}
+
+/// `sync_all` the file and its parent directory.
+pub(crate) fn sync_file_and_parent(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }

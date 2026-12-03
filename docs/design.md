@@ -136,18 +136,18 @@ A successful mutation is persisted in this order:
 
 ```text
 prepare (in-memory validation)
-→ append to journal and fsync
-→ apply to memory
-→ update the ledger directory by record type:
+→ append to journal + group fsync
+→ ordered apply to memory + write ledger directory:
      create / fence / explicit LAC → write meta.json (create empty entries.bin if needed)
-     add → append one record to entries.bin and fsync (do not rewrite the whole file)
+     add → append one record to entries.bin (no fsync yet)
      delete → remove the directory
-→ advance checkpoint to the end of the journal
+→ for adds: entries.bin group fsync (dirty files)
+→ ordered advance checkpoint past the journal record
 ```
 
 Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before checkpoint, restart replays from the old checkpoint; replay of add / fence / delete is idempotent. Deleting `ledgers/` and setting checkpoint to 0 can rebuild from the journal alone; on open, if replay needs it, a **one-shot** rewrite of `entries.bin` from memory is allowed (compaction); the hot path must not do that.
 
-The current implementation does **one fsync per journal record**, and each entry append is also fsync'd. Group commit can come later, but the journal must already be fsync'd before ack; that must not be relaxed.
+Journal and `entries.bin` each use **group commit** with **independent** knobs: waiters batch until `max_delay` (default **5ms**) or `max_records` (default **64**), then one `sync_all`; each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
 
 `entries.bin` starts with `OLE2`, then appends in order `entryId u64 | lac i64 | len u32 | payload`. The same `entryId` may appear multiple times (e.g. lac-only updates); on load, later writes override earlier ones. A tear at the end is truncated. It is not a second WAL: durable authority remains the journal; `entries.bin` is checkpointed local entry storage and must be written sequentially.
 

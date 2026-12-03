@@ -19,7 +19,7 @@
 
 ## 2. 耐久与错误
 
-1. `addEntry` / `recoveryAdd` / `fence` 返回 Ok 前，该副本 journal **必须已 fsync**。以后做 group commit 也不能弱化这条。
+1. `addEntry` / `recoveryAdd` / `fence` 返回 Ok 前，该副本 journal **必须已 fsync**。Group commit 可合并 force，但不能弱化这条。
 2. 同一 `(ledgerId, entryId)`：同 payload 幂等；不同 payload → `Conflict`。
 3. Fence 之后普通 add 失败；`recoveryAdd` 允许。
 4. cookie（`bookie_id`）与 `--bookie-id` 不一致 → 拒绝打开。

@@ -107,11 +107,6 @@ impl BookieState {
         self.ledgers.iter()
     }
 
-    /// Number of ledgers held in memory.
-    pub(crate) fn len(&self) -> usize {
-        self.ledgers.len()
-    }
-
     /// Insert a ledger loaded from disk (no journal prepare).
     pub(crate) fn insert_loaded(&mut self, ledger_id: LedgerId, ledger: LedgerMem) {
         self.ledgers.insert(ledger_id, ledger);
