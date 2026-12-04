@@ -3,7 +3,9 @@
 //! These run in the broker (or a test), across bookies. A single bookie cannot
 //! seal a ledger tail — striping means its highest entry is not the ledger tail.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::btree_map::Entry as BTreeEntry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::mpsc;
 
 use bytes::Bytes;
 
@@ -109,9 +111,9 @@ pub fn create_ledger_on_ensemble(
 
 /// Append one entry to its write quorum. Success means at least `Qa` journal acks.
 ///
-/// Contacts write-set bookies **in parallel** (scoped threads). The ledger metadata
-/// must be [`MetaState::Open`]. `lac` is whatever the writer has already confirmed;
-/// this function does not advance it.
+/// Contacts write-set bookies **in parallel** and concludes once `Qa` acks (or a
+/// hard error) are known. The ledger metadata must be [`MetaState::Open`]. `lac`
+/// is whatever the writer has already confirmed; this function does not advance it.
 pub fn append_entry(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,
@@ -127,16 +129,20 @@ pub fn append_entry(
     let ensemble = &fragment_for(meta, entry_id)?.ensemble;
     let targets = write_set(ensemble, meta.quorum.qw, entry_id)?;
     let ledger_id = meta.ledger_id;
-    let master_key = meta.master_key.as_slice();
-    let results = parallel_on(bookies, &targets, |bookie| {
-        bookie.add_entry(ledger_id, entry_id, lac, payload.clone(), master_key)
-    });
-    aggregate_write_acks(ledger_id, meta.quorum.qa as usize, results)
+    let master_key = meta.master_key.clone();
+    let payload = payload.clone();
+    race_write_acks(
+        bookies,
+        &targets,
+        ledger_id,
+        meta.quorum.qa as usize,
+        move |bookie| bookie.add_entry(ledger_id, entry_id, lac, payload.clone(), &master_key),
+    )
 }
 
 /// Contact each present target bookie on a scoped thread; join all before return.
-fn parallel_on<'a, T: Send>(
-    bookies: &'a HashMap<BookieId, &dyn Bookie>,
+fn parallel_on<T: Send>(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
     targets: &[BookieId],
     op: impl Fn(&dyn Bookie) -> T + Sync,
 ) -> Vec<T> {
@@ -147,8 +153,8 @@ fn parallel_on<'a, T: Send>(
 }
 
 /// Like [`parallel_on`], but pairs each result with the bookie id.
-fn parallel_labeled<'a, T: Send>(
-    bookies: &'a HashMap<BookieId, &dyn Bookie>,
+fn parallel_labeled<T: Send>(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
     targets: &[BookieId],
     op: impl Fn(&dyn Bookie) -> T + Sync,
 ) -> Vec<(BookieId, T)> {
@@ -170,25 +176,114 @@ fn parallel_labeled<'a, T: Send>(
     })
 }
 
-/// Shared write-set ack aggregation for append / recovery-add.
-fn aggregate_write_acks(ledger_id: LedgerId, qa: usize, results: Vec<Result<()>>) -> Result<usize> {
-    let mut acks = 0usize;
-    let mut saw_fence = false;
-    for res in results {
-        match res {
-            Ok(()) => acks += 1,
-            Err(Error::Fenced(_)) => saw_fence = true,
-            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => return Err(e),
-            Err(_) => {}
+/// Whether [`parallel_race`] should keep collecting replies or stop early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum RaceDecision {
+    /// Keep waiting for more replies.
+    Continue,
+    /// Conclusion reached; stop receiving further replies (scoped threads still join).
+    Done,
+}
+
+/// Race contacts; `decide` runs after each reply. On [`RaceDecision::Done`], stop
+/// waiting for further replies (stragglers still join before return).
+fn parallel_race<T: Send, R>(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    op: impl Fn(&dyn Bookie) -> T + Sync,
+    mut decide: impl FnMut(BookieId, T, &mut R) -> RaceDecision,
+    mut state: R,
+) -> R {
+    std::thread::scope(|scope| {
+        let op = &op;
+        let (tx, rx) = mpsc::channel();
+        let mut launched = 0usize;
+        for id in targets {
+            let Some(bookie) = bookies.get(id) else {
+                continue;
+            };
+            let bookie = *bookie;
+            let id = id.clone();
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let _ = tx.send((id, op(bookie)));
+            });
+            launched += 1;
         }
+        drop(tx);
+        for _ in 0..launched {
+            let Ok((id, value)) = rx.recv() else {
+                break;
+            };
+            if matches!(decide(id, value, &mut state), RaceDecision::Done) {
+                break;
+            }
+        }
+        state
+    })
+}
+
+/// Write-set ack race: conclude as soon as `Qa` acks or a hard error is known.
+///
+/// [`Error::Fenced`] does not early-exit — wait for remaining replies so a later
+/// ack can still reach `Qa`; only after exhaustion does a seen fence become
+/// [`Error::Fenced`].
+fn race_write_acks(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    ledger_id: LedgerId,
+    qa: usize,
+    op: impl Fn(&dyn Bookie) -> Result<()> + Sync,
+) -> Result<usize> {
+    struct Acc {
+        acks: usize,
+        saw_fence: bool,
+        hard_err: Option<Error>,
+    }
+    let Acc {
+        acks,
+        saw_fence,
+        hard_err,
+    } = parallel_race(
+        bookies,
+        targets,
+        op,
+        |_id, res, acc: &mut Acc| match res {
+            Ok(()) => {
+                acc.acks += 1;
+                if acc.acks >= qa {
+                    RaceDecision::Done
+                } else {
+                    RaceDecision::Continue
+                }
+            }
+            Err(Error::Fenced(_)) => {
+                acc.saw_fence = true;
+                RaceDecision::Continue
+            }
+            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => {
+                acc.hard_err = Some(e);
+                RaceDecision::Done
+            }
+            Err(_) => RaceDecision::Continue,
+        },
+        Acc {
+            acks: 0,
+            saw_fence: false,
+            hard_err: None,
+        },
+    );
+    if let Some(err) = hard_err {
+        return Err(err);
     }
     if acks >= qa {
-        return Ok(acks);
+        Ok(acks)
+    } else if saw_fence {
+        Err(Error::Fenced(ledger_id))
+    } else {
+        Err(Error::NotEnoughBookies)
     }
-    if saw_fence {
-        return Err(Error::Fenced(ledger_id));
-    }
-    Err(Error::NotEnoughBookies)
 }
 
 /// Read one entry from its write set. One matching copy is enough.
@@ -377,6 +472,8 @@ fn recover_once(
 }
 
 /// Fence ensemble members until every fragment has write-quorum coverage.
+///
+/// Returns as soon as coverage is known (straggler fences still join).
 fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<()> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
@@ -388,26 +485,44 @@ fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta
         }
     }
     let ledger_id = meta.ledger_id;
-    let master_key = meta.master_key.as_slice();
-    let results = parallel_labeled(bookies, &targets, |bookie| {
-        bookie.fence_ledger(ledger_id, master_key)
-    });
-    let mut fenced = HashSet::new();
-    for (id, res) in results {
-        match res {
-            Ok(()) => {
-                fenced.insert(id);
+    let master_key = meta.master_key.clone();
+    struct Acc {
+        fenced: HashSet<BookieId>,
+        /// Set when coverage is met (`Ok`) or master key is rejected (`Err`).
+        done: Option<Result<()>>,
+    }
+    let Acc { done, .. } = parallel_race(
+        bookies,
+        &targets,
+        |bookie| bookie.fence_ledger(ledger_id, &master_key),
+        |id, res, acc: &mut Acc| {
+            match res {
+                Ok(()) => {
+                    acc.fenced.insert(id);
+                }
+                Err(Error::Unauthorized(_)) => {
+                    acc.done = Some(Err(Error::Unauthorized(ledger_id)));
+                    return RaceDecision::Done;
+                }
+                Err(_) => {}
             }
-            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(ledger_id)),
-            Err(_) => {}
-        }
-    }
-    for frag in &meta.fragments {
-        if !write_quorum_covered(&frag.ensemble, meta.quorum, &fenced) {
-            return Err(Error::NotEnoughBookies);
-        }
-    }
-    Ok(())
+            if meta
+                .fragments
+                .iter()
+                .all(|frag| write_quorum_covered(&frag.ensemble, meta.quorum, &acc.fenced))
+            {
+                acc.done = Some(Ok(()));
+                RaceDecision::Done
+            } else {
+                RaceDecision::Continue
+            }
+        },
+        Acc {
+            fenced: HashSet::new(),
+            done: None,
+        },
+    );
+    done.unwrap_or(Err(Error::NotEnoughBookies))
 }
 
 /// Max LAC among successful replies once at least `Qa` ensemble members answered
@@ -419,7 +534,9 @@ fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Resul
         .ok_or_else(|| Error::InvalidArgument("ledger has no fragments".into()))?
         .ensemble;
     let ledger_id = meta.ledger_id;
-    let results = parallel_on(bookies, ensemble, |bookie| bookie.read_last_confirmed(ledger_id));
+    let results = parallel_on(bookies, ensemble, |bookie| {
+        bookie.read_last_confirmed(ledger_id)
+    });
     let mut heard = 0usize;
     let mut max_lac = -1i64;
     for res in results {
@@ -443,36 +560,115 @@ fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Resul
     Ok(max_lac)
 }
 
+/// How many local entries to pull per bookie during recover forward-scan.
+const RECOVER_READ_BATCH: usize = 64;
+
+fn entry_after_lac(max_lac: i64) -> Result<EntryId> {
+    if max_lac < 0 {
+        Ok(0)
+    } else {
+        Ok(u64::try_from(max_lac)
+            .map_err(|_| Error::InvalidArgument("lac does not fit in entry id".into()))?
+            .saturating_add(1))
+    }
+}
+
+fn require_entry_id_i64(entry_id: EntryId) -> Result<()> {
+    i64::try_from(entry_id)
+        .map(|_| ())
+        .map_err(|_| Error::InvalidArgument("entry id exceeds i64".into()))
+}
+
+fn next_entry_id(entry_id: EntryId) -> Result<EntryId> {
+    entry_id
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidArgument("entry id overflow".into()))
+}
+
 /// Forward-scan past `max_lac`, repairing each found entry until the first hole.
+///
+/// Prefers fenced [`Bookie::read_entries`] batches merged across the fragment
+/// ensemble; falls back to a single-entry probe when the batch does not cover
+/// the next id (hole proof / striping edge).
 fn scan_tail(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,
     max_lac: i64,
 ) -> Result<i64> {
     let mut last = max_lac;
-    let mut entry_id = if max_lac < 0 {
-        0
-    } else {
-        u64::try_from(max_lac)
-            .map_err(|_| Error::InvalidArgument("lac does not fit in entry id".into()))?
-            .saturating_add(1)
-    };
+    let mut entry_id = entry_after_lac(max_lac)?;
     loop {
-        if i64::try_from(entry_id).is_err() {
-            return Err(Error::InvalidArgument("entry id exceeds i64".into()));
-        }
-        // RecoveryReadsFence (BK #2614): fence each write-set member before the probe.
-        match probe_entry(bookies, meta, entry_id, /*fence=*/ true)? {
-            None => return Ok(last),
-            Some(entry) => {
-                repair(bookies, meta, &entry)?;
+        require_entry_id_i64(entry_id)?;
+        let batch_ensemble = fragment_for(meta, entry_id)?.ensemble.clone();
+        let found = fetch_tail_batch(bookies, meta, &batch_ensemble, entry_id, RECOVER_READ_BATCH)?;
+        loop {
+            require_entry_id_i64(entry_id)?;
+            if fragment_for(meta, entry_id)?.ensemble != batch_ensemble {
+                // New fragment: re-fence and pull a fresh batch.
+                break;
+            }
+            if let Some(entry) = found.get(&entry_id) {
+                repair(bookies, meta, entry)?;
                 last = entry_id as i64;
-                entry_id = entry_id
-                    .checked_add(1)
-                    .ok_or_else(|| Error::InvalidArgument("entry id overflow".into()))?;
+                entry_id = next_entry_id(entry_id)?;
+                continue;
+            }
+            // RecoveryReadsFence (BK #2614): probe fences write-set members before read.
+            match probe_entry(bookies, meta, entry_id, /*fence=*/ true)? {
+                None => return Ok(last),
+                Some(entry) => {
+                    repair(bookies, meta, &entry)?;
+                    last = entry_id as i64;
+                    entry_id = next_entry_id(entry_id)?;
+                    // Past the batch window (or only on a write-set member that
+                    // missed the batch); refresh from the new cursor.
+                    break;
+                }
             }
         }
     }
+}
+
+/// Fence `ensemble` then merge [`Bookie::read_entries`] starting at `from`.
+fn fetch_tail_batch(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    meta: &LedgerMeta,
+    ensemble: &[BookieId],
+    from: EntryId,
+    max: usize,
+) -> Result<BTreeMap<EntryId, Entry>> {
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.clone();
+    let results = parallel_on(bookies, ensemble, |bookie| {
+        bookie.fence_ledger(ledger_id, &master_key)?;
+        bookie.read_entries(ledger_id, from, max)
+    });
+    let mut found: BTreeMap<EntryId, Entry> = BTreeMap::new();
+    for res in results {
+        match res {
+            Ok(entries) => {
+                for entry in entries {
+                    match found.entry(entry.entry_id) {
+                        BTreeEntry::Vacant(slot) => {
+                            slot.insert(entry);
+                        }
+                        BTreeEntry::Occupied(slot) => {
+                            if slot.get().payload.as_ref() != entry.payload.as_ref() {
+                                return Err(Error::Conflict {
+                                    ledger_id,
+                                    entry_id: entry.entry_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(ledger_id)),
+            Err(_) => {}
+        }
+    }
+    Ok(found)
 }
 
 /// `Ok(None)` — every responding write-set bookie lacks the entry.
@@ -538,17 +734,20 @@ fn repair(
     let ensemble = &fragment_for(meta, entry.entry_id)?.ensemble;
     let targets = write_set(ensemble, meta.quorum.qw, entry.entry_id)?;
     let ledger_id = meta.ledger_id;
-    let master_key = meta.master_key.as_slice();
-    let results = parallel_on(bookies, &targets, |bookie| {
-        bookie.recovery_add_entry(
-            ledger_id,
-            entry.entry_id,
-            entry.lac,
-            entry.payload.clone(),
-            master_key,
-        )
-    });
-    aggregate_write_acks(ledger_id, meta.quorum.qa as usize, results).map(|_| ())
+    let master_key = meta.master_key.clone();
+    let entry_id = entry.entry_id;
+    let lac = entry.lac;
+    let payload = entry.payload.clone();
+    race_write_acks(
+        bookies,
+        &targets,
+        ledger_id,
+        meta.quorum.qa as usize,
+        move |bookie| {
+            bookie.recovery_add_entry(ledger_id, entry_id, lac, payload.clone(), &master_key)
+        },
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -811,12 +1010,7 @@ mod tests {
             fn read_entry(&self, id: LedgerId, entry_id: EntryId) -> Result<Entry> {
                 self.0.read_entry(id, entry_id)
             }
-            fn read_entries(
-                &self,
-                id: LedgerId,
-                from: EntryId,
-                max: usize,
-            ) -> Result<Vec<Entry>> {
+            fn read_entries(&self, id: LedgerId, from: EntryId, max: usize) -> Result<Vec<Entry>> {
                 self.0.read_entries(id, from, max)
             }
             fn list_entries(&self, id: LedgerId) -> Result<Vec<EntryId>> {
@@ -875,7 +1069,11 @@ mod tests {
         append_entry(&live, &meta, 0, -1, Bytes::from_static(b"ok")).unwrap();
         assert!(cluster.bookies[2].read_entry(1, 0).is_err());
         assert_eq!(
-            cluster.bookies[0].read_entry(1, 0).unwrap().payload.as_ref(),
+            cluster.bookies[0]
+                .read_entry(1, 0)
+                .unwrap()
+                .payload
+                .as_ref(),
             b"ok"
         );
     }

@@ -1,4 +1,4 @@
-//! Auditor: watch bookie registry, enqueue under-replicated ledgers.
+//! Auditor: poll the bookie registry while leader, enqueue under-replicated ledgers.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,11 +55,7 @@ pub struct Auditor<C: CoordStore> {
 
 impl<C: CoordStore + 'static> Auditor<C> {
     /// Create an auditor.
-    pub fn new(
-        coord: Arc<C>,
-        is_leader: Arc<AtomicBool>,
-        config: AuditorConfig,
-    ) -> Self {
+    pub fn new(coord: Arc<C>, is_leader: Arc<AtomicBool>, config: AuditorConfig) -> Self {
         let registry = BookieRegistry::new(Arc::clone(&coord));
         Self {
             coord,
@@ -69,7 +65,7 @@ impl<C: CoordStore + 'static> Auditor<C> {
         }
     }
 
-    /// Background loop.
+    /// Poll [`BookieRegistry`] on `scan_interval` while `is_leader` is true.
     pub fn spawn(self: &Arc<Self>) {
         let this = Arc::clone(self);
         thread::Builder::new()
@@ -104,7 +100,14 @@ impl<C: CoordStore + 'static> Auditor<C> {
 
     fn on_bookie_lost(&self, missing: &str) -> Result<()> {
         let not_before = now_unix() + self.config.lost_bookie_delay.as_secs() as i64;
-        for meta in self.scan_ledgers()? {
+        for ledger_id in self.ledgers_for_bookie(missing)? {
+            let meta = match self.load_ledger(ledger_id) {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!(%err, ledger_id, "skip ledger after bookie loss");
+                    continue;
+                }
+            };
             if !ledger_uses_bookie(&meta, missing) {
                 continue;
             }
@@ -122,11 +125,42 @@ impl<C: CoordStore + 'static> Auditor<C> {
                 missing_bookie = %missing,
                 "enqueued underreplicated task"
             );
-            self.config
-                .observer
-                .task_enqueued(meta.ledger_id, missing);
+            self.config.observer.task_enqueued(meta.ledger_id, missing);
         }
         Ok(())
+    }
+
+    /// Prefer bookie→ledger index; if that range is empty, scan all ledger metas
+    /// (legacy rows created before the index existed; also the true-empty case).
+    fn ledgers_for_bookie(&self, bookie_id: &str) -> Result<Vec<u64>> {
+        let prefix = keys::bookie_ledgers_prefix(bookie_id);
+        let end = keys::bookie_ledgers_prefix_end(bookie_id);
+        let mut ids: Vec<u64> = self
+            .coord
+            .range_scan(&prefix, &end)?
+            .into_iter()
+            .filter_map(|rec| keys::parse_ledger_id_suffix(&rec.key, &prefix))
+            .collect();
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            ids.dedup();
+            return Ok(ids);
+        }
+        // Legacy fallback.
+        Ok(self
+            .scan_ledgers()?
+            .into_iter()
+            .filter(|meta| ledger_uses_bookie(meta, bookie_id))
+            .map(|meta| meta.ledger_id)
+            .collect())
+    }
+
+    fn load_ledger(&self, ledger_id: u64) -> Result<LedgerMeta> {
+        let rec = self.coord.get(&keys::ledger_key(ledger_id))?;
+        let mut meta = decode_ledger_meta(&rec.value)?;
+        meta.ledger_id = ledger_id;
+        apply_meta_version(&mut meta, rec.version_id);
+        Ok(meta)
     }
 
     fn scan_ledgers(&self) -> Result<Vec<LedgerMeta>> {
@@ -135,17 +169,26 @@ impl<C: CoordStore + 'static> Auditor<C> {
             .range_scan(keys::ledgers_prefix(), keys::ledgers_prefix_end())?;
         let mut out = Vec::new();
         for rec in recs {
-            match serde_json::from_slice::<LedgerMeta>(&rec.value) {
+            match decode_ledger_meta(&rec.value) {
                 Ok(mut meta) => {
-                    if let Ok(v) = u64::try_from(rec.version_id) {
-                        meta.meta_version = v;
-                    }
+                    apply_meta_version(&mut meta, rec.version_id);
                     out.push(meta);
                 }
                 Err(err) => warn!(%err, key = %rec.key, "skip bad ledger meta"),
             }
         }
         Ok(out)
+    }
+}
+
+fn decode_ledger_meta(value: &[u8]) -> Result<LedgerMeta> {
+    serde_json::from_slice(value)
+        .map_err(|e| open_ledger::Error::Codec(format!("ledger meta json: {e}")))
+}
+
+fn apply_meta_version(meta: &mut LedgerMeta, version_id: i64) {
+    if let Ok(v) = u64::try_from(version_id) {
+        meta.meta_version = v;
     }
 }
 
@@ -176,11 +219,7 @@ mod tests {
         let metas = OxiaMetaStore::new(Arc::clone(&coord));
         let meta = open_ledger::LedgerMeta::new_open(
             1,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             vec!["b0".into(), "b1".into(), "b2".into()],
             b"k",
         )

@@ -61,8 +61,8 @@ LedgerMeta {
 
 The first fragment's `firstEntryId` is 0. Changing the ensemble only appends a fragment; `firstEntryId` must be greater than the previous segment's, and historical fragments are not modified.
 
-**ledgerId allocation (authoritative in this repo):** Client calls [`LedgerMetaStore::allocate_ledger_id`] (monotonic sequence at `/open-ledger/seq/ledger_id`) then writes `LedgerMeta` OPEN — prefer [`create_open_ledger_allocated`]. Upstream brokers (e.g. open-message) **must not** mint conflicting ids. Create sets `createdAtMs`; `MarkOrphan` sets `orphanMarked`.
-`MemoryMetaStore` is an in-process CAS for tests. Production uses Oxia (`OxiaMetaStore`): `LedgerMeta.meta_version` ↔ Oxia's `version_id`. Key layout is in `open_ledger::keys` (`/open-ledger/ledgers/...`, bookie registry, underreplicated, election).
+**ledgerId allocation (authoritative in this repo):** Client calls [`LedgerMetaStore::allocate_ledger_id`] (monotonic sequence at `/open-ledger/seq/ledger_id`) then writes `LedgerMeta` OPEN — prefer [`create_open_ledger_allocated`]. `OxiaMetaStore` reserves ids in batches of 32 per coordination CAS to absorb create storms. Upstream brokers (e.g. open-message) **must not** mint conflicting ids. Create sets `createdAtMs`; `MarkOrphan` sets `orphanMarked`.
+`MemoryMetaStore` is an in-process CAS for tests. Production uses Oxia (`OxiaMetaStore`): `LedgerMeta.meta_version` ↔ Oxia's `version_id`. Key layout is in `open_ledger::keys` (`/open-ledger/ledgers/...`, bookie registry, underreplicated, election, `/open-ledger/idx/by-bookie/{bookie}/{ledger}`).
 
 ### 3.2 Bookie-local
 
@@ -156,7 +156,7 @@ Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying r
 
 Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**: callers only register work and wait on a ticket. The journal flusher **batches appends** then one `sync_data`; both flushers coalesce up to `max_delay` (default **5ms**) or `max_records` (default **64**), and flush early after a ~1ms quiet slice when arrivals pause. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
 
-Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; `submit` schedules the write-set append on a **shared worker pool**, and `confirm` joins Qa. Quorum `append_entry`, ensemble `createLedger`, recovery fence / `readLastConfirmed` / probe contact bookies **in parallel**. One-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
+Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; `submit` schedules the write-set append on a **shared worker pool**, and `confirm` joins Qa. Quorum `append_entry` / recoveryAdd **race** for Qa (conclude once enough acks arrive); ensemble `createLedger`, recovery fence (early-exit once every fragment has write-quorum coverage), `readLastConfirmed`, and probes contact bookies **in parallel**. One-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
 
 Bookie hot path shards in-memory ledger state and caches open `entries.bin` / `index.bin` FDs (also used for seek reads); forces use `fdatasync` (`sync_data`). Journal segment GC runs on a background thread off the mutate ack path. `openledgerd` runs durable RPCs on a dedicated WorkPool; memory-only RPCs finish on the reactor. AutoRecovery keeps one gRPC channel per bookie address and copies with `ReadEntries` batches.
 
@@ -214,7 +214,8 @@ read readLastConfirmed in parallel from the last fragment's ensemble
   if valid responses >= Qa, take the maximum among them as maxLac
 
 from entryId = maxLac + 1 forward (**fenced recovery read**, BK #2614 / RecoveryReadsFence):
-  probe the write set in parallel: each reachable bookie fenceLedger then readEntry
+  fence the fragment ensemble, then ReadEntries batches (merged across members); repair contiguous hits with recoveryAdd (Qa race)
+  when the next id is not in the batch: probe the write set (fenceLedger then readEntry) for a definitive miss / late hit
   if one complete entry exists → recoveryAdd to the write set; if successes >= Qa, last = that id, continue
   if the entire write set explicitly answers "missing" → stop (those replicas are already fenced, so an old writer cannot flip "missing" into a successful add)
   if some bookie does not respond and no copy of the entry exists → NotEnoughBookies, do not CLOSED
@@ -265,6 +266,7 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 |---|---|
 | Bookie registry | Each sidecar writes ephemeral `/open-ledger/bookies/{id}` |
 | Auditor election | ephemeral `/open-ledger/election/auditor`; only the leader scans for lost bookies |
+| Bookie→ledger index | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` maintained on meta create/CAS/delete; Auditor prefers this over a full `/ledgers` scan (empty index ⇒ legacy full scan) |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`; process after `lostBookieRecoveryDelay` |
 | ReplicationWorker | Grab ephemeral lock, `readEntry` from surviving ensemble members, `recoveryAdd` to the local bookie, CAS replace missing with local id |
 | OPEN tail segment | Wait for grace first, then fence, then replicate; do not change entryId / payload |

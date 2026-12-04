@@ -110,10 +110,7 @@ impl MemoryCoordStore {
 impl CoordStore for MemoryCoordStore {
     fn get(&self, key: &str) -> open_ledger::Result<KvRecord> {
         let g = self.inner.lock().expect("coord");
-        let (value, version_id, _) = g
-            .map
-            .get(key)
-            .ok_or_else(|| Error::NotFound(0))?;
+        let (value, version_id, _) = g.map.get(key).ok_or_else(|| Error::NotFound(0))?;
         Ok(KvRecord {
             key: key.to_string(),
             value: value.clone(),

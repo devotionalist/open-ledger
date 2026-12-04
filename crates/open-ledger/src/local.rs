@@ -451,7 +451,9 @@ impl JournalShared {
         file.sync_all()?;
         let new_start = force.written_off;
         if new_start < force.active_start {
-            return Err(Error::Codec("journal rotate: tip before active_start".into()));
+            return Err(Error::Codec(
+                "journal rotate: tip before active_start".into(),
+            ));
         }
         // Already at a fresh empty segment.
         if new_start == force.active_start {
@@ -519,8 +521,7 @@ impl JournalShared {
                 (Ok(ends), Ok(())) => {
                     st.forced_off = st.written_off.max(st.forced_off);
                     self.force_total.fetch_add(1, Ordering::Relaxed);
-                    self.force_waiters_sum
-                        .fetch_add(waiters, Ordering::Relaxed);
+                    self.force_waiters_sum.fetch_add(waiters, Ordering::Relaxed);
                     finish_append_batch(batch, Ok(ends));
                 }
                 (Err(e), _) | (Ok(_), Err(e)) => {
@@ -866,8 +867,7 @@ impl EntriesShared {
                 Ok(()) => {
                     st.forced_ticket = sync_to;
                     self.force_total.fetch_add(1, Ordering::Relaxed);
-                    self.force_waiters_sum
-                        .fetch_add(waiters, Ordering::Relaxed);
+                    self.force_waiters_sum.fetch_add(waiters, Ordering::Relaxed);
                 }
                 Err(e) => {
                     // Re-queue failed paths so a later force can retry.
@@ -907,11 +907,7 @@ impl LedgerApplyGate {
     fn begin(&self, ledger_id: LedgerId, start_off: u64) {
         let mut g = self.waiting.lock().expect("ledger apply");
         g.entry(ledger_id).or_default().insert(start_off);
-        while g
-            .get(&ledger_id)
-            .and_then(|s| s.iter().next().copied())
-            != Some(start_off)
-        {
+        while g.get(&ledger_id).and_then(|s| s.iter().next().copied()) != Some(start_off) {
             g = self.cv.wait(g).expect("ledger apply cv");
         }
     }
@@ -1298,10 +1294,7 @@ impl LocalBookie {
                     .take(max)
                     .map(|(id, slot)| match slot.to_entry(ledger_id, *id) {
                         Some(entry) => Ok((*id, EntryFetch::Cached(entry))),
-                        None => Ok((
-                            *id,
-                            EntryFetch::Seek(slot.require_offset(ledger_id, *id)?),
-                        )),
+                        None => Ok((*id, EntryFetch::Seek(slot.require_offset(ledger_id, *id)?))),
                     })
                     .collect()
             })??;
@@ -1373,13 +1366,12 @@ impl LocalBookie {
         {
             let mut ckpt = wait_ckpt_turn(&self.ckpt, &self.ckpt_cv, start_off);
             ckpt.next_off = end_off;
-            let ckpt_res = if entries_res.is_ok()
-                && end_off.saturating_sub(ckpt.disk) >= CKPT_WRITE_BYTES
-            {
-                ckpt.write_to(&self.root, end_off)
-            } else {
-                Ok(())
-            };
+            let ckpt_res =
+                if entries_res.is_ok() && end_off.saturating_sub(ckpt.disk) >= CKPT_WRITE_BYTES {
+                    ckpt.write_to(&self.root, end_off)
+                } else {
+                    Ok(())
+                };
             self.ckpt_cv.notify_all();
             entries_res.and(ckpt_res)?;
         }
@@ -1466,7 +1458,10 @@ impl LocalBookie {
 
     fn remember_payload(&self, ledger_id: LedgerId, entry_id: EntryId, payload: bytes::Bytes) {
         let mut g = self.recent_payloads.lock().expect("recent payloads");
-        if let Some(pos) = g.iter().position(|(l, e, _)| *l == ledger_id && *e == entry_id) {
+        if let Some(pos) = g
+            .iter()
+            .position(|(l, e, _)| *l == ledger_id && *e == entry_id)
+        {
             g.remove(pos);
         }
         g.push_back((ledger_id, entry_id, payload));
@@ -1591,14 +1586,10 @@ impl LedgerStore for LocalBookie {
             return Err(Error::InvalidArgument("this_bookie mismatch".into()));
         }
         if !ensemble.iter().any(|b| b == this_bookie) {
-            return Err(Error::InvalidArgument(
-                "this_bookie not in ensemble".into(),
-            ));
+            return Err(Error::InvalidArgument("this_bookie not in ensemble".into()));
         }
         if ensemble.len() != quorum.e as usize {
-            return Err(Error::InvalidArgument(
-                "ensemble len must equal E".into(),
-            ));
+            return Err(Error::InvalidArgument("ensemble len must equal E".into()));
         }
         self.create_ledger(ledger_id, LEDGER_STORE_KEY)
     }
@@ -1628,9 +1619,7 @@ impl LedgerStore for LocalBookie {
     fn close(&self, ledger_id: LedgerId, last_entry_id: i64) -> Result<()> {
         let last = self.last_entry_id(ledger_id)?;
         if last_entry_id < -1 || last_entry_id > last {
-            return Err(Error::InvalidArgument(
-                "last_entry_id out of range".into(),
-            ));
+            return Err(Error::InvalidArgument("last_entry_id out of range".into()));
         }
         Ok(())
     }
@@ -1716,7 +1705,11 @@ mod tests {
             fs::remove_dir_all(&ledgers).unwrap();
         }
         fs::create_dir_all(&ledgers).unwrap();
-        fs::write(dir.path().join("journal").join("checkpoint"), 0u64.to_le_bytes()).unwrap();
+        fs::write(
+            dir.path().join("journal").join("checkpoint"),
+            0u64.to_le_bytes(),
+        )
+        .unwrap();
 
         let b = open_sync(dir.path(), id);
         assert!(b.is_fenced(1).unwrap());
@@ -1762,7 +1755,11 @@ mod tests {
         }
         fs::remove_dir_all(dir.path().join("ledgers")).unwrap();
         fs::create_dir_all(dir.path().join("ledgers")).unwrap();
-        fs::write(dir.path().join("journal").join("checkpoint"), 0u64.to_le_bytes()).unwrap();
+        fs::write(
+            dir.path().join("journal").join("checkpoint"),
+            0u64.to_le_bytes(),
+        )
+        .unwrap();
         let b = open_sync(dir.path(), id);
         assert!(matches!(b.read_entries(3, 0, 1), Err(Error::NotFound(3))));
     }

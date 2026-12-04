@@ -52,7 +52,8 @@ impl OxiaCoord {
     /// Connect to Oxia and spawn the bridge thread.
     pub fn connect(service_address: impl Into<String>) -> open_ledger::Result<Self> {
         let addr = service_address.into();
-        let (tx, rx) = mpsc::sync_channel(64);
+        // Depth absorbs create storms + auditor scans without blocking callers on the bridge.
+        let (tx, rx) = mpsc::sync_channel(256);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("oxia-coord".into())
@@ -184,10 +185,7 @@ fn run_bridge(
                     if ephemeral {
                         put = put.ephemeral();
                     }
-                    let out = put
-                        .await
-                        .map(|r| r.version.version_id)
-                        .map_err(map_err);
+                    let out = put.await.map(|r| r.version.version_id).map_err(map_err);
                     let _ = resp.send(out);
                 }
                 Req::Delete { key, expect, resp } => {

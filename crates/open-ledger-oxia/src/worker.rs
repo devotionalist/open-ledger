@@ -337,7 +337,10 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
 
             // Safety bound for open ledgers without end.
             if end_inclusive.is_none() && entry_id.saturating_sub(start) > 1_000_000 {
-                warn!(ledger_id = meta.ledger_id, "open ledger copy hit safety bound");
+                warn!(
+                    ledger_id = meta.ledger_id,
+                    "open ledger copy hit safety bound"
+                );
                 break;
             }
         }
@@ -385,7 +388,10 @@ fn remote_for<'a>(
     info: &BookieInfo,
 ) -> Option<&'a RemoteBookie> {
     if !remotes.contains_key(&info.address) {
-        remotes.insert(info.address.clone(), RemoteBookie::connect(&info.address).ok()?);
+        remotes.insert(
+            info.address.clone(),
+            RemoteBookie::connect(&info.address).ok()?,
+        );
     }
     remotes.get(&info.address)
 }
@@ -427,7 +433,11 @@ fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bo
 
 fn fragment_end(meta: &LedgerMeta, frag_idx: usize) -> Option<u64> {
     if frag_idx + 1 < meta.fragments.len() {
-        Some(meta.fragments[frag_idx + 1].first_entry_id.saturating_sub(1))
+        Some(
+            meta.fragments[frag_idx + 1]
+                .first_entry_id
+                .saturating_sub(1),
+        )
     } else if meta.state == MetaState::Closed && meta.last_entry_id >= 0 {
         Some(meta.last_entry_id as u64)
     } else {
@@ -457,11 +467,7 @@ mod tests {
     fn fragment_end_closed() {
         let mut meta = LedgerMeta::new_open(
             1,
-            Quorum {
-                e: 2,
-                qw: 2,
-                qa: 1,
-            },
+            Quorum { e: 2, qw: 2, qa: 1 },
             vec!["a".into(), "b".into()],
             b"k",
         )

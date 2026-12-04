@@ -84,6 +84,28 @@ pub fn index_underreplicated() -> &'static str {
     "/open-ledger/idx/underreplicated"
 }
 
+/// Inclusive start of ledgers that list `bookie_id` in any fragment ensemble.
+///
+/// Keys: `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` (empty value).
+/// `bookie_id` must not contain `/` (would break the single-segment hierarchy).
+pub fn bookie_ledgers_prefix(bookie_id: &str) -> String {
+    debug_assert!(
+        !bookie_id.contains('/'),
+        "bookie id must not contain '/' (key hierarchy)"
+    );
+    format!("{ROOT}/idx/by-bookie/{bookie_id}/")
+}
+
+/// Exclusive end of the bookie→ledger index range for `bookie_id`.
+pub fn bookie_ledgers_prefix_end(bookie_id: &str) -> String {
+    format!("{}~", bookie_ledgers_prefix(bookie_id))
+}
+
+/// One bookie→ledger index entry.
+pub fn bookie_ledger_key(bookie_id: &str, ledger_id: LedgerId) -> String {
+    format!("{}{ledger_id}", bookie_ledgers_prefix(bookie_id))
+}
+
 /// Which OpenKV index Set (if any) tracks `key` for listing.
 pub fn index_set_for_key(key: &str) -> Option<&'static str> {
     if key.starts_with(ledgers_prefix()) {

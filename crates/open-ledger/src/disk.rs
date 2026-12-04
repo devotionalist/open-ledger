@@ -542,9 +542,7 @@ fn index_from_entries_buf(
     let mut i = 4usize;
     while i < buf.len() {
         if buf.len() - i < 20 {
-            return Err(Error::Codec(format!(
-                "ledger {ledger_id} torn entries.bin"
-            )));
+            return Err(Error::Codec(format!("ledger {ledger_id} torn entries.bin")));
         }
         let offset = i as u64;
         let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
@@ -697,8 +695,14 @@ mod tests {
         assert!(led.entries[&0].payload.is_none());
         assert_eq!(led.entries[&0].offset, Some(p0.offset));
         assert_eq!(led.entries[&1].offset, Some(p1.offset));
-        assert_eq!(read_entry_at(root, 1, p0.offset).unwrap().payload.as_ref(), b"a");
-        assert_eq!(read_entry_at(root, 1, p1.offset).unwrap().payload.as_ref(), b"bb");
+        assert_eq!(
+            read_entry_at(root, 1, p0.offset).unwrap().payload.as_ref(),
+            b"a"
+        );
+        assert_eq!(
+            read_entry_at(root, 1, p1.offset).unwrap().payload.as_ref(),
+            b"bb"
+        );
     }
 
     #[test]

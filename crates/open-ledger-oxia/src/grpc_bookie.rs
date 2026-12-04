@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use open_ledger::{Error, Entry, EntryId, LedgerId, Result};
+use open_ledger::{Entry, EntryId, Error, LedgerId, Result};
 use tokio::runtime::Runtime;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -63,10 +63,11 @@ impl RemoteBookie {
     pub fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         match self.call(|c| {
-            self.rt.block_on(c.create_ledger(Request::new(CreateLedgerRequest {
-                ledger_id,
-                master_key: master_key.clone(),
-            })))
+            self.rt
+                .block_on(c.create_ledger(Request::new(CreateLedgerRequest {
+                    ledger_id,
+                    master_key: master_key.clone(),
+                })))
         }) {
             Ok(_) | Err(Error::AlreadyExists(_)) => Ok(()),
             Err(err) => Err(err),
@@ -85,10 +86,11 @@ impl RemoteBookie {
     /// Read one entry.
     pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
         let resp = self.call(|c| {
-            self.rt.block_on(c.read_entry(Request::new(ReadEntryRequest {
-                ledger_id,
-                entry_id,
-            })))
+            self.rt
+                .block_on(c.read_entry(Request::new(ReadEntryRequest {
+                    ledger_id,
+                    entry_id,
+                })))
         })?;
         let e = resp
             .into_inner()
@@ -112,7 +114,12 @@ impl RemoteBookie {
                     max,
                 })))
         })?;
-        Ok(resp.into_inner().entries.into_iter().map(entry_from_pb).collect())
+        Ok(resp
+            .into_inner()
+            .entries
+            .into_iter()
+            .map(entry_from_pb)
+            .collect())
     }
 
     /// Recovery add onto this bookie.
@@ -143,10 +150,11 @@ impl RemoteBookie {
     pub fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         self.call(|c| {
-            self.rt.block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
-                ledger_id,
-                master_key: master_key.clone(),
-            })))
+            self.rt
+                .block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
+                    ledger_id,
+                    master_key: master_key.clone(),
+                })))
         })
         .map(|_| ())
     }

@@ -221,14 +221,10 @@ impl crate::store::LedgerStore for MemoryBookie {
             .validate()
             .map_err(|e| Error::InvalidArgument(e.into()))?;
         if !ensemble.iter().any(|b| b == this_bookie) {
-            return Err(Error::InvalidArgument(
-                "this_bookie not in ensemble".into(),
-            ));
+            return Err(Error::InvalidArgument("this_bookie not in ensemble".into()));
         }
         if ensemble.len() != quorum.e as usize {
-            return Err(Error::InvalidArgument(
-                "ensemble len must equal E".into(),
-            ));
+            return Err(Error::InvalidArgument("ensemble len must equal E".into()));
         }
         self.create_ledger(ledger_id, LEDGER_STORE_KEY)
     }
@@ -255,9 +251,7 @@ impl crate::store::LedgerStore for MemoryBookie {
     fn close(&self, ledger_id: LedgerId, last_entry_id: i64) -> Result<()> {
         let last = self.last_entry_id(ledger_id)?;
         if last_entry_id < -1 || last_entry_id > last {
-            return Err(Error::InvalidArgument(
-                "last_entry_id out of range".into(),
-            ));
+            return Err(Error::InvalidArgument("last_entry_id out of range".into()));
         }
         Ok(())
     }

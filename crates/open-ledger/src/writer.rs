@@ -4,10 +4,10 @@
 //! bookie's journal flusher can coalesce `sync_all`. [`LedgerWriter`] is one-at-a-time and
 //! correct, but serial waits cannot fill a group-commit batch.
 
+use bytes::Bytes;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use bytes::Bytes;
 
 use crate::client::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
@@ -408,11 +408,7 @@ mod tests {
             &metas,
             Arc::clone(&map),
             1,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             first,
             KEY,
         )
@@ -430,7 +426,11 @@ mod tests {
         assert_eq!(e2, 2);
         assert!(cluster.bookies[0].read_entry(1, 2).is_err());
         assert_eq!(
-            cluster.bookies[3].read_entry(1, 2).unwrap().payload.as_ref(),
+            cluster.bookies[3]
+                .read_entry(1, 2)
+                .unwrap()
+                .payload
+                .as_ref(),
             b"c"
         );
     }
@@ -444,11 +444,7 @@ mod tests {
             &metas,
             map,
             1,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             cluster.ids.clone(),
             KEY,
         )
@@ -478,7 +474,10 @@ mod tests {
             [
                 ("b0".into(), fast.clone() as Arc<dyn Bookie>),
                 ("b1".into(), Arc::new(slow_bookie) as Arc<dyn Bookie>),
-                ("b2".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+                (
+                    "b2".into(),
+                    Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>,
+                ),
             ]
             .into_iter()
             .collect(),
@@ -488,11 +487,7 @@ mod tests {
             &metas,
             Arc::clone(&map),
             1,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             vec!["b0".into(), "b1".into(), "b2".into()],
             KEY,
         )

@@ -65,7 +65,10 @@ fn main() {
         listed.iter().any(|r| r.key == lkey),
         "ledger key missing from index scan: {listed:?}"
     );
-    println!("index range_scan ok ({} keys, includes {lkey})", listed.len());
+    println!(
+        "index range_scan ok ({} keys, includes {lkey})",
+        listed.len()
+    );
 
     let _ = coord.delete(&key, Some(v2));
     let _ = coord.delete(&lkey, None);

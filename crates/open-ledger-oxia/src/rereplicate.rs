@@ -224,7 +224,11 @@ fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bo
 
 fn fragment_end(meta: &LedgerMeta, frag_idx: usize) -> Option<u64> {
     if frag_idx + 1 < meta.fragments.len() {
-        Some(meta.fragments[frag_idx + 1].first_entry_id.saturating_sub(1))
+        Some(
+            meta.fragments[frag_idx + 1]
+                .first_entry_id
+                .saturating_sub(1),
+        )
     } else if meta.state == MetaState::Closed && meta.last_entry_id >= 0 {
         Some(meta.last_entry_id as u64)
     } else {
@@ -271,11 +275,7 @@ mod tests {
             &metas,
             &map,
             1,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             vec!["b0".into(), "b1".into(), "b2".into()],
             b"k",
         )
@@ -317,14 +317,8 @@ mod tests {
         .unwrap();
         assert!(done);
         let updated = metas.get(1).unwrap();
-        assert!(!updated.fragments[0]
-            .ensemble
-            .iter()
-            .any(|b| b == "b2"));
-        assert!(updated.fragments[0]
-            .ensemble
-            .iter()
-            .any(|b| b == "b3"));
+        assert!(!updated.fragments[0].ensemble.iter().any(|b| b == "b2"));
+        assert!(updated.fragments[0].ensemble.iter().any(|b| b == "b3"));
         assert_eq!(b3.read_entry(1, 0).unwrap().payload.as_ref(), b"e0");
         assert_eq!(b3.read_entry(1, 1).unwrap().payload.as_ref(), b"e1");
     }
@@ -349,11 +343,7 @@ mod tests {
             &metas,
             &map,
             2,
-            Quorum {
-                e: 3,
-                qw: 3,
-                qa: 2,
-            },
+            Quorum { e: 3, qw: 3, qa: 2 },
             vec!["b0".into(), "b1".into(), "b2".into()],
             b"k",
         )

@@ -73,12 +73,8 @@ impl<C: CoordStore + 'static> AuditorElection<C> {
                 Ok(())
             }
             Err(Error::NotFound(_)) => self.apply_claim(
-                self.coord.put(
-                    key,
-                    self.identity.as_bytes(),
-                    PutExpect::NotExists,
-                    true,
-                ),
+                self.coord
+                    .put(key, self.identity.as_bytes(), PutExpect::NotExists, true),
                 /*announce=*/ true,
             ),
             Err(err) => Err(err),

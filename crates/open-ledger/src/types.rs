@@ -91,7 +91,12 @@ pub struct Entry {
 
 impl Entry {
     /// Construct an [`Entry`] from ids, LAC hint, and payload.
-    pub fn new(ledger_id: LedgerId, entry_id: EntryId, lac: i64, payload: impl Into<Bytes>) -> Self {
+    pub fn new(
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: impl Into<Bytes>,
+    ) -> Self {
         Self {
             ledger_id,
             entry_id,

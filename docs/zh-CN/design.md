@@ -62,9 +62,9 @@ LedgerMeta {
 
 第一个 fragment 的 `firstEntryId` 为 0。换 ensemble 只追加 fragment，`firstEntryId` 必须大于上一段，历史 fragment 不改。
 
-**ledgerId 发号（本仓权威）**：Client 调 [`LedgerMetaStore::allocate_ledger_id`]（`/open-ledger/seq/ledger_id` 单调序列）再写 `LedgerMeta` OPEN——优先 [`create_open_ledger_allocated`]。上游 Broker（如 open-message）**不得**另发冲突号。Create 写 `createdAtMs`；`MarkOrphan` 置 `orphanMarked`。
+**ledgerId 发号（本仓权威）**：Client 调 [`LedgerMetaStore::allocate_ledger_id`]（`/open-ledger/seq/ledger_id` 单调序列）再写 `LedgerMeta` OPEN——优先 [`create_open_ledger_allocated`]。`OxiaMetaStore` 每次协调 CAS 预留 32 个 id，吸收创建风暴。上游 Broker（如 open-message）**不得**另发冲突号。Create 写 `createdAtMs`；`MarkOrphan` 置 `orphanMarked`。
 
-`MemoryMetaStore` 是测试用的进程内 CAS。生产环境用 Oxia（`OxiaMetaStore`）：`LedgerMeta.meta_version` ↔ Oxia `version_id`。键布局见 `open_ledger::keys`（`/open-ledger/ledgers/...`、bookie registry、underreplicated、election）。
+`MemoryMetaStore` 是测试用的进程内 CAS。生产环境用 Oxia（`OxiaMetaStore`）：`LedgerMeta.meta_version` ↔ Oxia `version_id`。键布局见 `open_ledger::keys`（`/open-ledger/ledgers/...`、bookie registry、underreplicated、election、`/open-ledger/idx/by-bookie/{bookie}/{ledger}`）。
 
 ### 3.2 Bookie 本地
 
@@ -157,7 +157,7 @@ prepare（内存校验）
 
 Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**：调用方只登记并等 ticket。Journal flusher **合批 append** 再一次 `sync_data`；两者在有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**），若约 1ms 无新到达则提前 flush。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
-吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry`、ensemble `createLedger`、recovery 的 fence / `readLastConfirmed` / probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
+吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry` / recoveryAdd 对 Qa **竞速结束**（够 ack 即结论）；ensemble `createLedger`、recovery fence（每个 fragment 达到 write-quorum coverage 即可提前结束）、`readLastConfirmed`、probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 
 Bookie 热路径对内存 ledger 状态与 `entries.bin` / `index.bin` FD 缓存按 ledger **分片**（读路径复用 FD）；force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 耐久 RPC 走专用 WorkPool；纯内存 RPC 在 reactor 内联完成。AutoRecovery 按地址复用 gRPC channel，并用 `ReadEntries` 批量复制。
 
@@ -215,7 +215,8 @@ CAS OPEN → IN_RECOVERY
   有效响应 >= Qa，取其中最大值 maxLac
 
 从 entryId = maxLac + 1 向前（**fenced recovery read**，BK #2614 / RecoveryReadsFence）：
-  对 write set **并行** probe：每个可达 bookie 先 fenceLedger，再 readEntry
+  先 fence fragment ensemble，再 ReadEntries 合批（跨成员合并）；连续命中用 recoveryAdd（Qa 竞速）修补
+  下一条不在 batch 内时：对 write set probe（fenceLedger 再 readEntry）做确定性缺失 / 补读
   有一份完整 entry → recoveryAdd 到 write set，成功数 >= Qa，last = 该 id，继续
   write set 全部明确回答「没有」→ 停止（此时这些副本已 fenced，旧 writer 不能再把「没有」翻成成功 add）
   有 bookie 无响应，且没有任何一份 entry → NotEnoughBookies，不 CLOSED
@@ -266,6 +267,7 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 |---|---|
 | Bookie registry | 每个 sidecar 写 ephemeral `/open-ledger/bookies/{id}` |
 | Auditor election | ephemeral `/open-ledger/election/auditor`；仅 leader 扫丢 bookie |
+| Bookie→ledger 索引 | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}`，meta create/CAS/delete 维护；Auditor 优先用索引（空则回退全量 `/ledgers` 扫描） |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`；`lostBookieRecoveryDelay` 后再处理 |
 | ReplicationWorker | 抢 ephemeral lock，从仍存活的 ensemble 成员 `readEntry`，对本机 bookie `recoveryAdd`，CAS 把 missing 换成 local id |
 | OPEN 尾段 | 先等 grace，再 fence 再复制；不改 entryId / payload |

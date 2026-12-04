@@ -157,8 +157,9 @@ mod tests {
         let meta = metas.create(meta).unwrap();
         let bookie = MemoryBookie::new();
         bookie.create_ledger(id, b"k").unwrap();
-        let map: HashMap<BookieId, &dyn Bookie> =
-            [("b0".into(), &bookie as &dyn Bookie)].into_iter().collect();
+        let map: HashMap<BookieId, &dyn Bookie> = [("b0".into(), &bookie as &dyn Bookie)]
+            .into_iter()
+            .collect();
 
         assert!(reap_orphans(&metas, &map, DEFAULT_ORPHAN_GRACE_MS, None)
             .unwrap()
@@ -182,8 +183,9 @@ mod tests {
         metas.create(meta).unwrap();
         let bookie = MemoryBookie::new();
         bookie.create_ledger(id, b"k").unwrap();
-        let map: HashMap<BookieId, &dyn Bookie> =
-            [("b0".into(), &bookie as &dyn Bookie)].into_iter().collect();
+        let map: HashMap<BookieId, &dyn Bookie> = [("b0".into(), &bookie as &dyn Bookie)]
+            .into_iter()
+            .collect();
 
         let empty_refs = HashSet::new();
         let reaped = reap_orphans(&metas, &map, 0, Some(&empty_refs)).unwrap();

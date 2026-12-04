@@ -73,13 +73,15 @@ impl<C: CoordStore + 'static> BookieRegistry<C> {
             .range_scan(keys::bookies_prefix(), keys::bookies_prefix_end())?;
         Ok(recs
             .into_iter()
-            .filter_map(|rec| match serde_json::from_slice::<BookieInfo>(&rec.value) {
-                Ok(info) => Some(info),
-                Err(err) => {
-                    warn!(%err, key = %rec.key, "skip bad bookie registry record");
-                    None
-                }
-            })
+            .filter_map(
+                |rec| match serde_json::from_slice::<BookieInfo>(&rec.value) {
+                    Ok(info) => Some(info),
+                    Err(err) => {
+                        warn!(%err, key = %rec.key, "skip bad bookie registry record");
+                        None
+                    }
+                },
+            )
             .collect())
     }
 }
