@@ -19,6 +19,13 @@ pub struct Metrics {
     journal_bytes: IntGauge,
     ledger_count: IntGauge,
     fenced_count: IntGauge,
+    journal_force_total: IntGauge,
+    entries_force_total: IntGauge,
+    journal_force_waiters_sum: IntGauge,
+    entries_force_waiters_sum: IntGauge,
+    hydrate_total: IntGauge,
+    checkpoint_disk: IntGauge,
+    checkpoint_writes: IntGauge,
 }
 
 impl Metrics {
@@ -66,6 +73,34 @@ impl Metrics {
             "openledger_bookie_fenced_ledgers",
             "Fenced ledgers on this bookie",
         )?;
+        let journal_force_total = IntGauge::new(
+            "openledger_bookie_journal_force_total",
+            "Journal flusher sync_all count since process start",
+        )?;
+        let entries_force_total = IntGauge::new(
+            "openledger_bookie_entries_force_total",
+            "Entries flusher sync_all count since process start",
+        )?;
+        let journal_force_waiters_sum = IntGauge::new(
+            "openledger_bookie_journal_force_waiters_sum",
+            "Sum of journal waiter counts at each force (divide by force_total for avg batch)",
+        )?;
+        let entries_force_waiters_sum = IntGauge::new(
+            "openledger_bookie_entries_force_waiters_sum",
+            "Sum of entries waiter counts at each force",
+        )?;
+        let hydrate_total = IntGauge::new(
+            "openledger_bookie_hydrate_total",
+            "Adds that hydrated payload from disk for conflict checks",
+        )?;
+        let checkpoint_disk = IntGauge::new(
+            "openledger_bookie_checkpoint_disk_bytes",
+            "On-disk journal checkpoint offset",
+        )?;
+        let checkpoint_writes = IntGauge::new(
+            "openledger_bookie_checkpoint_writes_total",
+            "Checkpoint file rewrite count since open",
+        )?;
 
         for c in [
             Box::new(rpc_total.clone()) as Box<dyn prometheus::core::Collector>,
@@ -75,6 +110,13 @@ impl Metrics {
             Box::new(journal_bytes.clone()),
             Box::new(ledger_count.clone()),
             Box::new(fenced_count.clone()),
+            Box::new(journal_force_total.clone()),
+            Box::new(entries_force_total.clone()),
+            Box::new(journal_force_waiters_sum.clone()),
+            Box::new(entries_force_waiters_sum.clone()),
+            Box::new(hydrate_total.clone()),
+            Box::new(checkpoint_disk.clone()),
+            Box::new(checkpoint_writes.clone()),
         ] {
             registry.register(c)?;
         }
@@ -88,6 +130,13 @@ impl Metrics {
             journal_bytes,
             ledger_count,
             fenced_count,
+            journal_force_total,
+            entries_force_total,
+            journal_force_waiters_sum,
+            entries_force_waiters_sum,
+            hydrate_total,
+            checkpoint_disk,
+            checkpoint_writes,
         }))
     }
 
@@ -111,6 +160,13 @@ impl Metrics {
                 .inc();
         }
         if let Some((n, direction)) = bytes {
+            self.observe_bytes(method, direction, n);
+        }
+    }
+
+    /// Record payload bytes for a method (`in` / `out`).
+    pub fn observe_bytes(&self, method: &str, direction: &str, n: u64) {
+        if n > 0 {
             self.rpc_bytes
                 .with_label_values(&[method, direction])
                 .inc_by(n);
@@ -122,6 +178,17 @@ impl Metrics {
         self.journal_bytes.set(snap.journal_len as i64);
         self.ledger_count.set(snap.ledger_count as i64);
         self.fenced_count.set(snap.fenced_count as i64);
+        self.journal_force_total
+            .set(snap.journal_force_total as i64);
+        self.entries_force_total
+            .set(snap.entries_force_total as i64);
+        self.journal_force_waiters_sum
+            .set(snap.journal_force_waiters_sum as i64);
+        self.entries_force_waiters_sum
+            .set(snap.entries_force_waiters_sum as i64);
+        self.hydrate_total.set(snap.hydrate_total as i64);
+        self.checkpoint_disk.set(snap.checkpoint_disk as i64);
+        self.checkpoint_writes.set(snap.checkpoint_writes as i64);
     }
 
     /// Encode Prometheus text exposition.

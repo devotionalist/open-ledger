@@ -140,17 +140,18 @@ body.tag:
 ```text
 prepare（内存校验）
 → journal 追加 + group fsync
-→ 有序应用到内存并写 ledger 目录：
+→ 按 ledger FIFO 应用并写 ledger 目录（不同 ledger 可并行）：
      create / fence / explicit LAC → 写 meta.json（必要时建空 entries.bin / index.bin）
      add → 向 entries.bin 追加一条 OLE2，并向 index.bin 追加一条 OLI1（此时尚未 fsync）
      delete → 删目录
 → add：entries.bin + index.bin group fsync（脏 ledger）
-→ 有序把 checkpoint 推进过该 journal 记录
+→ 全局有序推进内存 checkpoint 越过该 journal 记录；
+  仅当相对上次 fsync 的滞后达到约 1 MiB（或 flush / 轮转驱动的 GC 追赶）时才重写 checkpoint 文件
 ```
 
-因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 之前崩溃，重启从旧 checkpoint 回放；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin` 与 `index.bin`（整理），热路径禁止这么做。
+因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 文件尚未追上时崩溃，重启从**盘上** checkpoint 回放（可能更长一段后缀）；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin` 与 `index.bin`（整理），热路径禁止这么做。
 
-**Journal 轮转 + GC（BookKeeper 风格）：** 当活动段达到 `JournalBatch::max_segment_bytes`（默认 **64 MiB**；`0` 关闭）时，bookie 滚动新的 `journal-{globalTip}.log`。checkpoint 推进后，删除末端偏移 `<= checkpoint` 的已密封段。只丢已完全 checkpoint 的字节——它们已在 `ledgers/`。配置：`openledgerd --journal-max-segment-bytes`。
+**Journal 轮转 + GC（BookKeeper 风格）：** 当活动段达到 `JournalBatch::max_segment_bytes`（默认 **64 MiB**；`0` 关闭）时，bookie 滚动新的 `journal-{globalTip}.log`。段 GC **只看盘上 checkpoint**（不用超前于文件的内存游标）。末端偏移 `<=` 该值的已密封段会被删除。只丢已完全 checkpoint 的字节——它们已在 `ledgers/`。配置：`openledgerd --journal-max-segment-bytes`。
 
 因已 GC 的段前缀被丢弃，wipe `ledgers/` 再只靠剩余 journal 回放，无法重建只存在于已删段中的历史；该区间以 ledger 目录为准。
 

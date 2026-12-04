@@ -28,17 +28,29 @@ pub(crate) struct Scanned {
     pub torn_tail: bool,
 }
 
-/// Encode one [`Rec`] as an `OLJ1` framed journal record.
+/// Encode one [`Rec`] as an `OLJ1` framed journal record into a fresh buffer.
+#[cfg(test)]
 pub(crate) fn encode(rec: &Rec) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
+    let mut out = Vec::new();
+    encode_to(rec, &mut out)?;
+    Ok(out)
+}
+
+/// Encode one [`Rec`] into `out` (cleared first) so callers can reuse the allocation.
+pub(crate) fn encode_to(rec: &Rec, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    // Body is built after an 8-byte header reservation so we can fill length in place.
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let body_start = out.len();
     match rec {
         Rec::Create {
             ledger_id,
             master_key,
         } => {
-            body.push(TAG_CREATE);
-            put_u64(&mut body, *ledger_id);
-            put_bytes(&mut body, master_key)?;
+            out.push(TAG_CREATE);
+            put_u64(out, *ledger_id);
+            put_bytes(out, master_key)?;
         }
         Rec::Add {
             ledger_id,
@@ -48,45 +60,44 @@ pub(crate) fn encode(rec: &Rec) -> Result<Vec<u8>> {
             recovery,
             master_key,
         } => {
-            body.push(TAG_ADD);
-            body.push(u8::from(*recovery));
-            put_u64(&mut body, *ledger_id);
-            put_u64(&mut body, *entry_id);
-            put_i64(&mut body, *lac);
-            put_bytes(&mut body, master_key)?;
-            put_bytes(&mut body, payload)?;
+            out.push(TAG_ADD);
+            out.push(u8::from(*recovery));
+            put_u64(out, *ledger_id);
+            put_u64(out, *entry_id);
+            put_i64(out, *lac);
+            put_bytes(out, master_key)?;
+            put_bytes(out, payload)?;
         }
         Rec::Fence {
             ledger_id,
             master_key,
         } => {
-            body.push(TAG_FENCE);
-            put_u64(&mut body, *ledger_id);
-            put_bytes(&mut body, master_key)?;
+            out.push(TAG_FENCE);
+            put_u64(out, *ledger_id);
+            put_bytes(out, master_key)?;
         }
         Rec::ExplicitLac {
             ledger_id,
             lac,
             master_key,
         } => {
-            body.push(TAG_LAC);
-            put_u64(&mut body, *ledger_id);
-            put_i64(&mut body, *lac);
-            put_bytes(&mut body, master_key)?;
+            out.push(TAG_LAC);
+            put_u64(out, *ledger_id);
+            put_i64(out, *lac);
+            put_bytes(out, master_key)?;
         }
         Rec::Delete { ledger_id } => {
-            body.push(TAG_DELETE);
-            put_u64(&mut body, *ledger_id);
+            out.push(TAG_DELETE);
+            put_u64(out, *ledger_id);
         }
     }
-    if body.len() > MAX_BODY as usize {
+    let body_len = out.len() - body_start;
+    if body_len > MAX_BODY as usize {
+        out.clear();
         return Err(Error::InvalidArgument("journal record too large".into()));
     }
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    Ok(out)
+    out[4..8].copy_from_slice(&(body_len as u32).to_le_bytes());
+    Ok(())
 }
 
 /// Scan `buf` for complete frames; bad magic on a full header is corruption.

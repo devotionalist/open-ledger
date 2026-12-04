@@ -28,7 +28,7 @@ openledgerd BookieService (tonic async_trait)
 - Listen default `:3181`. Log field `model=callback/async-reaction+spawn_blocking`.
 - Hot path must not call blocking stubs or wait on the receive future beyond awaiting the work-pool join.
 - **Graceful shutdown**: SIGTERM / SIGINT → `serve_with_shutdown` stops accept and drains in-flight RPCs (up to `--shutdown-grace-secs`, default 25) → `LocalBookie::flush` → exit. Align k8s `terminationGracePeriodSeconds` above this value.
-- **Group commit**: journal and entries each use a dedicated flusher thread — callers wait on tickets; the flusher coalesces up to `--journal-batch-ms` / `--entries-batch-ms` (default 5) and `--*-batch-max` (default 64) after work appears (`0` = force immediately). Each RPC still waits until covering forces complete before Finish. Prefer pipelined / async clients so one writer can fill batches.
+- **Group commit**: journal and entries each use a dedicated flusher thread — callers wait on tickets; the flusher coalesces up to `--journal-batch-ms` / `--entries-batch-ms` (default 5) and `--*-batch-max` (default 64) after work appears (`0` = force immediately). Apply+persist is FIFO **per ledger** (parallel across ledgers); checkpoint advance stays globally ordered and may coalesce disk rewrites. Each RPC still waits until covering forces complete before Finish. Prefer pipelined / async clients so one writer can fill batches.
 
 ## Go client (`open-ledger-client-go`)
 

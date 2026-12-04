@@ -138,17 +138,19 @@ A successful mutation is persisted in this order:
 ```text
 prepare (in-memory validation)
 → append to journal + group fsync
-→ ordered apply to memory + write ledger directory:
+→ per-ledger FIFO apply + write ledger directory (parallel across different ledgers):
      create / fence / explicit LAC → write meta.json (create empty entries.bin / index.bin if needed)
      add → append one OLE2 record to entries.bin and one OLI1 record to index.bin (no fsync yet)
      delete → remove the directory
 → for adds: entries.bin + index.bin group fsync (dirty ledgers)
-→ ordered advance checkpoint past the journal record
+→ global ordered advance of the in-memory checkpoint past the journal record;
+  rewrite the checkpoint file only when the lag vs last fsynced value reaches ~1 MiB
+  (or on flush / rotate-driven GC catch-up)
 ```
 
-Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before checkpoint, restart replays from the old checkpoint; replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` from memory is allowed (compaction); the hot path must not do that.
+Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before the checkpoint file catches up, restart replays from the on-disk checkpoint (possibly a longer suffix); replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` from memory is allowed (compaction); the hot path must not do that.
 
-**Journal rotate + GC (BookKeeper-style):** when the active segment reaches `JournalBatch::max_segment_bytes` (default **64 MiB**; `0` disables), the bookie rolls a new `journal-{globalTip}.log`. After checkpoint advances, sealed segments whose end offset is `<= checkpoint` are deleted. Only fully checkpointed bytes are dropped — they already live under `ledgers/`. Configure via `openledgerd --journal-max-segment-bytes`.
+**Journal rotate + GC (BookKeeper-style):** when the active segment reaches `JournalBatch::max_segment_bytes` (default **64 MiB**; `0` disables), the bookie rolls a new `journal-{globalTip}.log`. Segment GC uses the **on-disk** checkpoint only (never the ahead-of-file memory cursor). Sealed segments whose end offset is `<=` that value are deleted. Only fully checkpointed bytes are dropped — they already live under `ledgers/`. Configure via `openledgerd --journal-max-segment-bytes`.
 
 Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying remaining journal files cannot rebuild history that lived only in deleted segments; ledger storage is authoritative for that range.
 

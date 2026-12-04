@@ -138,6 +138,9 @@ async fn main() -> open_ledger::Result<()> {
             Err(open_ledger::Error::AlreadyExists(_)) => {}
             Err(e) => return Err(e),
         }
+        // Sync LedgerStore appends are fine for smoke; production writers should
+        // pipeline (PipelineWriter / async multi-inflight) so journal group commit
+        // sees concurrent waiters.
         let next = bookie.read(1, 0, 1024)?.len() as u64;
         bookie.append(1, next, next as i64 - 1, bytes::Bytes::from_static(b"smoke"))?;
         info!(entry_id = next, "smoke append ok");
@@ -165,7 +168,10 @@ async fn main() -> open_ledger::Result<()> {
     );
 
     let serve = Server::builder()
-        .add_service(BookieServer::new(BookieService::new(Arc::clone(&bookie))))
+        .add_service(BookieServer::new(BookieService::new(
+            Arc::clone(&bookie),
+            Arc::clone(&metrics),
+        )))
         .serve_with_shutdown(args.listen, async move {
             wait_shutdown_signal().await;
             info!(

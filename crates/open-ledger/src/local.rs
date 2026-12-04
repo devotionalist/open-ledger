@@ -26,13 +26,23 @@
 //! After a durable add, LocalBookie keeps index offsets and drops payloads from
 //! RAM; [`Self::read_entry`] seeks via `index.bin` / stored offset.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Disk checkpoint is rewritten after this many durable journal bytes (or on flush).
+const CKPT_WRITE_BYTES: u64 = 1024 * 1024;
+
+thread_local! {
+    /// Reused journal encode buffer (avoids per-mutate allocation).
+    static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+}
 
 use bytes::Bytes;
 
@@ -142,8 +152,6 @@ struct JournalForceState {
     shutdown: bool,
     /// Sticky flush failure shared with waiters in the batch.
     last_err: Option<String>,
-    #[cfg(test)]
-    force_count: u64,
 }
 
 fn segment_path(dir: &Path, start: u64) -> PathBuf {
@@ -236,6 +244,10 @@ struct JournalShared {
     force: Mutex<JournalForceState>,
     cv: Condvar,
     batch: JournalBatch,
+    /// Completed `sync_all` count.
+    force_total: AtomicU64,
+    /// Sum of waiter counts observed at each force (for average batch size).
+    force_waiters_sum: AtomicU64,
 }
 
 /// Append-only segmented journal with a dedicated group-commit flusher thread.
@@ -266,17 +278,17 @@ impl GroupJournal {
                 kick: false,
                 shutdown: false,
                 last_err: None,
-                #[cfg(test)]
-                force_count: 0,
             }),
             cv: Condvar::new(),
             batch,
+            force_total: AtomicU64::new(0),
+            force_waiters_sum: AtomicU64::new(0),
         });
         let worker = Arc::clone(&inner);
         let flusher = thread::Builder::new()
             .name("ol-journal-flush".into())
             .spawn(move || worker.flush_loop())
-            .map_err(|e| Error::Io(e))?;
+            .map_err(Error::Io)?;
         Ok(Self {
             inner,
             flusher: Some(flusher),
@@ -339,9 +351,12 @@ impl GroupJournal {
         }
     }
 
-    #[cfg(test)]
-    fn force_count(&self) -> u64 {
-        self.inner.force.lock().expect("journal force").force_count
+    fn force_total(&self) -> u64 {
+        self.inner.force_total.load(Ordering::Relaxed)
+    }
+
+    fn force_waiters_sum(&self) -> u64 {
+        self.inner.force_waiters_sum.load(Ordering::Relaxed)
     }
 
     fn written_off(&self) -> u64 {
@@ -421,7 +436,7 @@ impl JournalShared {
     /// Dedicated flusher: coalesce up to delay / max_records after work appears.
     fn flush_loop(&self) {
         loop {
-            let sync_to = {
+            let (sync_to, waiters) = {
                 let mut st = self.force.lock().expect("journal force");
                 loop {
                     if st.shutdown && st.written_off <= st.forced_off {
@@ -461,7 +476,8 @@ impl JournalShared {
                     st.kick = false;
                 }
 
-                st.written_off
+                let waiters = st.waiters as u64;
+                (st.written_off, waiters)
             };
 
             // Lock order: never hold `force` while taking `file` (append holds file→force).
@@ -471,10 +487,9 @@ impl JournalShared {
             match sync_res {
                 Ok(()) => {
                     st.forced_off = sync_to.max(st.forced_off);
-                    #[cfg(test)]
-                    {
-                        st.force_count += 1;
-                    }
+                    self.force_total.fetch_add(1, Ordering::Relaxed);
+                    self.force_waiters_sum
+                        .fetch_add(waiters, Ordering::Relaxed);
                 }
                 Err(e) => {
                     st.last_err = Some(e.to_string());
@@ -499,8 +514,6 @@ struct EntriesForceState {
     /// Flusher thread should exit once durable catch-up is done.
     shutdown: bool,
     last_err: Option<String>,
-    #[cfg(test)]
-    force_count: u64,
 }
 
 /// Shared entries force state for waiters and the flusher thread.
@@ -508,6 +521,8 @@ struct EntriesShared {
     force: Mutex<EntriesForceState>,
     cv: Condvar,
     batch: EntriesBatch,
+    force_total: AtomicU64,
+    force_waiters_sum: AtomicU64,
 }
 
 /// Group `sync_all` over dirty `entries.bin` (+ sibling `index.bin`) via a dedicated flusher.
@@ -528,11 +543,11 @@ impl GroupEntries {
                 kick: false,
                 shutdown: false,
                 last_err: None,
-                #[cfg(test)]
-                force_count: 0,
             }),
             cv: Condvar::new(),
             batch,
+            force_total: AtomicU64::new(0),
+            force_waiters_sum: AtomicU64::new(0),
         });
         let worker = Arc::clone(&inner);
         let flusher = thread::Builder::new()
@@ -592,9 +607,12 @@ impl GroupEntries {
         }
     }
 
-    #[cfg(test)]
-    fn force_count(&self) -> u64 {
-        self.inner.force.lock().expect("entries force").force_count
+    fn force_total(&self) -> u64 {
+        self.inner.force_total.load(Ordering::Relaxed)
+    }
+
+    fn force_waiters_sum(&self) -> u64 {
+        self.inner.force_waiters_sum.load(Ordering::Relaxed)
     }
 }
 
@@ -616,7 +634,7 @@ impl EntriesShared {
     /// Dedicated flusher: coalesce up to delay / max_records after dirty paths appear.
     fn flush_loop(&self) {
         loop {
-            let (paths, sync_to) = {
+            let (paths, sync_to, waiters) = {
                 let mut st = self.force.lock().expect("entries force");
                 loop {
                     if st.shutdown && st.dirty.is_empty() && st.forced_ticket >= st.next_ticket {
@@ -656,9 +674,10 @@ impl EntriesShared {
                     st.kick = false;
                 }
 
+                let waiters = st.waiters as u64;
                 let paths: Vec<PathBuf> = st.dirty.drain().collect();
                 let sync_to = st.next_ticket;
-                (paths, sync_to)
+                (paths, sync_to, waiters)
             };
 
             let sync_res: Result<()> = paths
@@ -669,10 +688,9 @@ impl EntriesShared {
             match sync_res {
                 Ok(()) => {
                     st.forced_ticket = sync_to;
-                    #[cfg(test)]
-                    {
-                        st.force_count += 1;
-                    }
+                    self.force_total.fetch_add(1, Ordering::Relaxed);
+                    self.force_waiters_sum
+                        .fetch_add(waiters, Ordering::Relaxed);
                 }
                 Err(e) => {
                     // Re-queue failed paths so a later force can retry.
@@ -693,21 +711,76 @@ enum EntryFetch {
     Seek(u64),
 }
 
-/// In-order cursor for journal-offset ordered phases (apply+write, or checkpoint).
-struct CommitState {
-    /// Next journal offset that may run this phase.
-    next_off: u64,
+/// Per-ledger FIFO gate keyed by journal `start_off` (different ledgers run concurrently).
+struct LedgerApplyGate {
+    /// Waiting (and in-flight) start offsets per ledger; head = minimum.
+    waiting: Mutex<HashMap<LedgerId, BTreeSet<u64>>>,
+    cv: Condvar,
 }
 
-/// Block until this journal offset owns the ordered commit phase.
-fn wait_commit_turn<'a>(
-    lock: &'a Mutex<CommitState>,
+impl LedgerApplyGate {
+    fn new() -> Self {
+        Self {
+            waiting: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Block until `start_off` is the oldest pending apply for `ledger_id`.
+    fn begin(&self, ledger_id: LedgerId, start_off: u64) {
+        let mut g = self.waiting.lock().expect("ledger apply");
+        g.entry(ledger_id).or_default().insert(start_off);
+        while g
+            .get(&ledger_id)
+            .and_then(|s| s.iter().next().copied())
+            != Some(start_off)
+        {
+            g = self.cv.wait(g).expect("ledger apply cv");
+        }
+    }
+
+    /// Release `start_off` so the next waiter for this ledger can run.
+    fn end(&self, ledger_id: LedgerId, start_off: u64) {
+        let mut g = self.waiting.lock().expect("ledger apply");
+        if let Some(set) = g.get_mut(&ledger_id) {
+            set.remove(&start_off);
+            if set.is_empty() {
+                g.remove(&ledger_id);
+            }
+        }
+        self.cv.notify_all();
+    }
+}
+
+/// Global checkpoint cursor + coalesced disk writes.
+struct CheckpointState {
+    /// Next journal offset that may run the checkpoint phase.
+    next_off: u64,
+    /// Last offset written to the checkpoint file.
+    disk: u64,
+    /// How many times the checkpoint file was rewritten.
+    write_count: u64,
+}
+
+impl CheckpointState {
+    /// Rewrite the checkpoint file to `off` and update [`Self::disk`] / [`Self::write_count`].
+    fn write_to(&mut self, root: &Path, off: u64) -> Result<()> {
+        disk::write_checkpoint(root, off)?;
+        self.disk = off;
+        self.write_count += 1;
+        Ok(())
+    }
+}
+
+/// Block until this journal offset owns the ordered checkpoint phase.
+fn wait_ckpt_turn<'a>(
+    lock: &'a Mutex<CheckpointState>,
     cv: &Condvar,
     start_off: u64,
-) -> MutexGuard<'a, CommitState> {
-    let mut g = lock.lock().expect("commit");
+) -> MutexGuard<'a, CheckpointState> {
+    let mut g = lock.lock().expect("ckpt");
     while g.next_off != start_off {
-        g = cv.wait(g).expect("commit cv");
+        g = cv.wait(g).expect("ckpt cv");
     }
     g
 }
@@ -740,6 +813,20 @@ pub struct AdminSnapshot {
     pub fenced_count: usize,
     /// Optional truncated ledger list (`max_ledgers`).
     pub ledgers: Vec<LedgerSummary>,
+    /// Journal flusher `sync_all` count.
+    pub journal_force_total: u64,
+    /// Sum of journal waiter counts at each force.
+    pub journal_force_waiters_sum: u64,
+    /// Entries flusher `sync_all` count.
+    pub entries_force_total: u64,
+    /// Sum of entries waiter counts at each force.
+    pub entries_force_waiters_sum: u64,
+    /// Times an add hydrated payload from disk for conflict check.
+    pub hydrate_total: u64,
+    /// Last durable checkpoint offset on disk.
+    pub checkpoint_disk: u64,
+    /// Checkpoint file rewrite count since open.
+    pub checkpoint_writes: u64,
 }
 
 /// Single-node bookie with durable OLJ1 journal and group commit.
@@ -749,12 +836,12 @@ pub struct LocalBookie {
     state: Mutex<BookieState>,
     journal: GroupJournal,
     entries: GroupEntries,
-    /// Serialize apply + disk write (no entries fsync) in journal-offset order.
-    apply: Mutex<CommitState>,
-    apply_cv: Condvar,
+    /// Per-ledger FIFO apply + persist (parallel across ledgers).
+    ledger_apply: LedgerApplyGate,
     /// Serialize checkpoint after data durability, in journal-offset order.
-    ckpt: Mutex<CommitState>,
+    ckpt: Mutex<CheckpointState>,
     ckpt_cv: Condvar,
+    hydrate_total: AtomicU64,
 }
 
 impl LocalBookie {
@@ -817,6 +904,8 @@ impl LocalBookie {
             replayed = true;
         }
         if replayed {
+            // Disk load is offset-only; hydrate so one-shot rebuild can rewrite entries.bin.
+            Self::hydrate_all_payloads(&root, &mut state)?;
             disk::rebuild_ledgers(&root, &state)?;
             disk::reload_index_slots(&root, &mut state)?;
             disk::write_checkpoint(&root, tip)?;
@@ -830,10 +919,14 @@ impl LocalBookie {
             state: Mutex::new(state),
             journal,
             entries,
-            apply: Mutex::new(CommitState { next_off: tip }),
-            apply_cv: Condvar::new(),
-            ckpt: Mutex::new(CommitState { next_off: tip }),
+            ledger_apply: LedgerApplyGate::new(),
+            ckpt: Mutex::new(CheckpointState {
+                next_off: tip,
+                disk: tip,
+                write_count: 0,
+            }),
             ckpt_cv: Condvar::new(),
+            hydrate_total: AtomicU64::new(0),
         })
     }
 
@@ -869,12 +962,20 @@ impl LocalBookie {
                 });
             }
         }
+        let ckpt = self.ckpt.lock().expect("ckpt");
         AdminSnapshot {
             bookie_id: self.bookie_id.clone(),
             journal_len: self.journal.written_off(),
             ledger_count,
             fenced_count,
             ledgers,
+            journal_force_total: self.journal.force_total(),
+            journal_force_waiters_sum: self.journal.force_waiters_sum(),
+            entries_force_total: self.entries.force_total(),
+            entries_force_waiters_sum: self.entries.force_waiters_sum(),
+            hydrate_total: self.hydrate_total.load(Ordering::Relaxed),
+            checkpoint_disk: ckpt.disk,
+            checkpoint_writes: ckpt.write_count,
         }
     }
 
@@ -896,10 +997,21 @@ impl LocalBookie {
             .read_last_confirmed(ledger_id)
     }
 
-    /// Best-effort journal + entries force before process exit.
+    /// Best-effort journal + entries force + checkpoint file catch-up before exit.
     pub fn flush(&self) -> Result<()> {
         self.journal.force_all()?;
-        self.entries.force_all()
+        self.entries.force_all()?;
+        self.flush_checkpoint_disk()
+    }
+
+    /// Force the checkpoint file up to the in-memory contiguous prefix.
+    fn flush_checkpoint_disk(&self) -> Result<()> {
+        let mut ckpt = self.ckpt.lock().expect("ckpt");
+        if ckpt.disk >= ckpt.next_off {
+            return Ok(());
+        }
+        let off = ckpt.next_off;
+        ckpt.write_to(&self.root, off)
     }
 
     /// Create ledger storage. Same master key is idempotent.
@@ -995,7 +1107,7 @@ impl LocalBookie {
         max: usize,
     ) -> Result<Vec<Entry>> {
         // Collect under the lock; seek outside so disk I/O does not hold state.
-        let fetches: Vec<EntryFetch> = {
+        let fetches: Vec<(EntryId, EntryFetch)> = {
             let state = self.state.lock().expect("state");
             let led = state.get(ledger_id).ok_or(Error::NotFound(ledger_id))?;
             led.entries
@@ -1003,19 +1115,35 @@ impl LocalBookie {
                 .take(max)
                 .map(|(id, slot)| {
                     if let Some(entry) = slot.to_entry(ledger_id, *id) {
-                        Ok(EntryFetch::Cached(entry))
+                        Ok((*id, EntryFetch::Cached(entry)))
                     } else {
-                        Ok(EntryFetch::Seek(slot.require_offset(ledger_id, *id)?))
+                        Ok((
+                            *id,
+                            EntryFetch::Seek(slot.require_offset(ledger_id, *id)?),
+                        ))
                     }
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        // Seek in file-offset order, then restore entry-id order for the response.
+        let mut seeks: Vec<(EntryId, u64)> = fetches
+            .iter()
+            .filter_map(|(id, f)| match f {
+                EntryFetch::Seek(off) => Some((*id, *off)),
+                EntryFetch::Cached(_) => None,
+            })
+            .collect();
+        seeks.sort_by_key(|(_, off)| *off);
+        let mut from_disk: HashMap<EntryId, Entry> = HashMap::new();
+        for (id, offset) in seeks {
+            from_disk.insert(id, disk::read_entry_at(&self.root, ledger_id, offset)?);
+        }
         let mut out = Vec::with_capacity(fetches.len());
-        for fetch in fetches {
+        for (id, fetch) in fetches {
             match fetch {
                 EntryFetch::Cached(entry) => out.push(entry),
-                EntryFetch::Seek(offset) => {
-                    out.push(disk::read_entry_at(&self.root, ledger_id, offset)?)
+                EntryFetch::Seek(_) => {
+                    out.push(from_disk.remove(&id).expect("seek result"));
                 }
             }
         }
@@ -1030,49 +1158,67 @@ impl LocalBookie {
     fn mutate(&self, rec: Rec) -> Result<()> {
         {
             let mut state = self.state.lock().expect("state");
-            
-            if let Rec::Add { ledger_id,entry_id, ..} = &rec {
-                Self::hydrate_entry(&self.root, &mut state, *ledger_id, *entry_id)?;
+            if let Rec::Add {
+                ledger_id,
+                entry_id,
+                ..
+            } = &rec
+            {
+                self.hydrate_tracked(&mut state, *ledger_id, *entry_id)?;
             }
-
             if !state.prepare(&rec)? {
                 return Ok(());
             }
         }
 
-        let encoded = journal::encode(&rec)?;
-        let rec_len = encoded.len() as u64;
-        let end_off = self.journal.append_force(&encoded)?;
-        let start_off = end_off - rec_len;
+        let (end_off, start_off) = ENCODE_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            journal::encode_to(&rec, &mut buf)?;
+            let rec_len = buf.len() as u64;
+            let end_off = self.journal.append_force(&buf)?;
+            Ok::<_, Error>((end_off, end_off - rec_len))
+        })?;
 
-        // Phase 1: ordered apply + write (entries without fsync; meta already durable).
-        // Always advance the cursor so an apply/write failure cannot stall later waiters.
+        let ledger_id = rec.ledger_id();
+
+        // Phase 1: per-ledger FIFO apply + write (entries without fsync).
         let entries_path = {
-            let mut apply = wait_commit_turn(&self.apply, &self.apply_cv, start_off);
+            self.ledger_apply.begin(ledger_id, start_off);
             let path_res = self.apply_and_persist(&rec);
-            apply.next_off = end_off;
-            self.apply_cv.notify_all();
+            self.ledger_apply.end(ledger_id, start_off);
             path_res?
         };
 
         // Phase 2: group-commit entries.bin + index.bin (concurrent waiters coalesce).
         let entries_res = entries_path.map_or(Ok(()), |path| self.entries.force_path(&path));
 
-        // Phase 3: ordered checkpoint after data durability.
-        // Always advance the cursor so a force failure cannot stall later waiters.
+        // Phase 3: global ordered checkpoint; coalesce disk writes.
+        // Always advance `next_off` so a force failure cannot stall later waiters.
         {
-            let mut ckpt = wait_commit_turn(&self.ckpt, &self.ckpt_cv, start_off);
-            let ckpt_res = match &entries_res {
-                Ok(()) => disk::write_checkpoint(&self.root, end_off),
-                Err(_) => Ok(()),
-            };
+            let mut ckpt = wait_ckpt_turn(&self.ckpt, &self.ckpt_cv, start_off);
             ckpt.next_off = end_off;
+            let ckpt_res = if entries_res.is_ok()
+                && end_off.saturating_sub(ckpt.disk) >= CKPT_WRITE_BYTES
+            {
+                ckpt.write_to(&self.root, end_off)
+            } else {
+                Ok(())
+            };
             self.ckpt_cv.notify_all();
             entries_res.and(ckpt_res)?;
         }
-        // Drop sealed segments fully covered by the durable checkpoint (BK-style GC).
-        let cp = disk::read_checkpoint(&self.root).unwrap_or(end_off);
-        let _ = self.journal.gc_sealed_segments(cp);
+        // GC only against the on-disk checkpoint. If rotation left sealed segments
+        // ahead of `disk`, catch the file up to `next_off` so GC can reclaim them.
+        {
+            let mut ckpt = self.ckpt.lock().expect("ckpt");
+            if ckpt.next_off > ckpt.disk && self.journal.active_start() > ckpt.disk {
+                let off = ckpt.next_off;
+                ckpt.write_to(&self.root, off)?;
+            }
+            let cp = ckpt.disk;
+            drop(ckpt);
+            let _ = self.journal.gc_sealed_segments(cp);
+        }
         Ok(())
     }
 
@@ -1087,7 +1233,7 @@ impl LocalBookie {
             } = rec
             {
                 // Re-hydrate if a prior force cleared the payload between prepare and apply.
-                Self::hydrate_entry(&self.root, &mut state, *ledger_id, *entry_id)?;
+                self.hydrate_tracked(&mut state, *ledger_id, *entry_id)?;
             }
             state.apply(rec.clone())?;
         }
@@ -1138,25 +1284,52 @@ impl LocalBookie {
         }
     }
 
+    /// Hydrate and bump [`Self::hydrate_total`] when a disk read occurred.
+    fn hydrate_tracked(
+        &self,
+        state: &mut BookieState,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+    ) -> Result<()> {
+        if Self::hydrate_entry(&self.root, state, ledger_id, entry_id)? {
+            self.hydrate_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Load payload from `entries.bin` when the slot is index-only (conflict check).
+    ///
+    /// Returns `true` when a disk read was performed.
     fn hydrate_entry(
         root: &Path,
         state: &mut BookieState,
         ledger_id: LedgerId,
         entry_id: EntryId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(led) = state.get_mut(ledger_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(slot) = led.entries.get_mut(&entry_id) else {
-            return Ok(());
+            return Ok(false);
         };
         if slot.payload.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let offset = slot.require_offset(ledger_id, entry_id)?;
         let entry = disk::read_entry_at(root, ledger_id, offset)?;
         slot.payload = Some(entry.payload);
+        Ok(true)
+    }
+
+    /// Fill payloads for every offset-only slot (open / replay rebuild only).
+    fn hydrate_all_payloads(root: &Path, state: &mut BookieState) -> Result<()> {
+        let jobs: Vec<(LedgerId, EntryId)> = state
+            .iter()
+            .flat_map(|(id, led)| led.entries.keys().map(|eid| (*id, *eid)))
+            .collect();
+        for (ledger_id, entry_id) in jobs {
+            let _ = Self::hydrate_entry(root, state, ledger_id, entry_id)?;
+        }
         Ok(())
     }
 
@@ -1171,12 +1344,19 @@ impl LocalBookie {
 
     #[cfg(test)]
     fn journal_force_count(&self) -> u64 {
-        self.journal.force_count()
+        self.journal.force_total()
     }
 
     #[cfg(test)]
     fn entries_force_count(&self) -> u64 {
-        self.entries.force_count()
+        self.entries.force_total()
+    }
+}
+
+impl Drop for LocalBookie {
+    fn drop(&mut self) {
+        // Coalesced checkpoint: catch the file up on clean shutdown.
+        let _ = self.flush();
     }
 }
 
@@ -1704,5 +1884,101 @@ mod tests {
         assert!(!legacy.exists());
         assert!(segment_path(&jdir, 0).exists());
         assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"legacy");
+    }
+
+    #[test]
+    fn same_ledger_concurrent_adds_and_fence_stay_consistent() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        let b = Arc::new(open_sync(dir.path(), "b0"));
+        b.create_ledger(1, key).unwrap();
+        // Concurrent adds on one ledger: apply gate keeps journal-order FIFO.
+        let barrier = Arc::new(Barrier::new(2));
+        let b0 = Arc::clone(&b);
+        let barrier0 = Arc::clone(&barrier);
+        let t0 = thread::spawn(move || {
+            barrier0.wait();
+            b0.add_entry(1, 0, -1, Bytes::from_static(b"e0"), key)
+                .unwrap();
+        });
+        let b1 = Arc::clone(&b);
+        let barrier1 = Arc::clone(&barrier);
+        let t1 = thread::spawn(move || {
+            barrier1.wait();
+            b1.add_entry(1, 1, 0, Bytes::from_static(b"e1"), key)
+                .unwrap();
+        });
+        t0.join().unwrap();
+        t1.join().unwrap();
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"e0");
+        assert_eq!(b.read_entry(1, 1).unwrap().payload.as_ref(), b"e1");
+        assert_eq!(b.last_entry_id(1).unwrap(), 1);
+
+        // Fence after both adds; a later normal add must see Fenced.
+        b.fence_ledger(1, key).unwrap();
+        assert!(b.is_fenced(1).unwrap());
+        match b.add_entry(1, 2, 1, Bytes::from_static(b"e2"), key) {
+            Err(Error::Fenced(_)) => {}
+            other => panic!("expected Fenced after fence, got {other:?}"),
+        }
+        // Recovery add still allowed and uses the same per-ledger gate.
+        b.recovery_add_entry(1, 2, 1, Bytes::from_static(b"e2"), key)
+            .unwrap();
+        assert_eq!(b.read_entry(1, 2).unwrap().payload.as_ref(), b"e2");
+    }
+
+    #[test]
+    fn checkpoint_coalesces_disk_writes() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        // Disable rotate so GC does not force catch-up writes mid-test.
+        let journal = JournalBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+            max_segment_bytes: 0,
+        };
+        let entries = EntriesBatch {
+            max_delay: Duration::ZERO,
+            max_records: 1,
+        };
+        let b = LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap();
+        b.create_ledger(1, key).unwrap();
+        let writes_before = b.admin_snapshot(0).checkpoint_writes;
+        let n = 40u64;
+        for i in 0..n {
+            b.add_entry(1, i, i as i64 - 1, Bytes::from(vec![3u8; 64]), key)
+                .unwrap();
+        }
+        let writes_after = b.admin_snapshot(0).checkpoint_writes;
+        let delta = writes_after.saturating_sub(writes_before);
+        assert!(
+            delta < n,
+            "expected coalesced checkpoint writes: delta={delta} adds={n}"
+        );
+        // Memory cursor advanced; flush should catch the file up if needed.
+        b.flush().unwrap();
+        let snap = b.admin_snapshot(0);
+        assert_eq!(snap.checkpoint_disk, snap.journal_len);
+    }
+
+    #[test]
+    fn flush_stats_increase_after_adds() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        let b = open_sync(dir.path(), "b0");
+        let before = b.admin_snapshot(0);
+        b.create_ledger(1, key).unwrap();
+        b.add_entry(1, 0, -1, Bytes::from_static(b"x"), key)
+            .unwrap();
+        let after = b.admin_snapshot(0);
+        assert!(
+            after.journal_force_total > before.journal_force_total,
+            "journal_force_total must increase"
+        );
+        assert!(
+            after.entries_force_total > before.entries_force_total,
+            "entries_force_total must increase"
+        );
+        assert!(after.journal_len > before.journal_len);
     }
 }
