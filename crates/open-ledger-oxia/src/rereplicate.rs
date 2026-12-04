@@ -8,6 +8,9 @@ use open_ledger::{Bookie, Error, LedgerMeta, LedgerMetaStore, MetaState, Result}
 
 use crate::task::RereplicateTask;
 
+/// Entries fetched per `read_entries` while copying a fragment.
+const COPY_READ_BATCH: usize = 64;
+
 /// Copy missing-bookie fragments onto `local` and CAS ensemble ids.
 ///
 /// Used by unit tests and as the bookie-agnostic core of AutoRecovery.
@@ -131,27 +134,39 @@ fn copy_fragment(
 
     let mut entry_id = start;
     while !copy_done(meta, entry_id, end_inclusive) {
-        match read_from_sources(&sources, meta.ledger_id, entry_id) {
-            Some(entry) => {
-                if charge_byte_budget(byte_budget, entry.payload.len()) {
-                    return Ok(CopyProgress::BudgetHit);
-                }
-                local.recovery_add_entry(
-                    meta.ledger_id,
-                    entry.entry_id,
-                    entry.lac,
-                    entry.payload,
-                    &meta.master_key,
-                )?;
-                if !entry_interval.is_zero() {
-                    thread::sleep(entry_interval);
-                }
+        let batch = read_batch_from_sources(&sources, meta.ledger_id, entry_id);
+        if batch.is_empty() {
+            if end_inclusive.is_some() {
                 entry_id += 1;
+                continue;
             }
-            None if end_inclusive.is_some() => {
-                entry_id += 1;
+            break;
+        }
+
+        for entry in batch {
+            if entry.entry_id < entry_id {
+                continue;
             }
-            None => break,
+            // Past end, or a hole on the open tail: stop (do not skip ahead).
+            if end_inclusive.is_some_and(|end| entry.entry_id > end)
+                || (entry.entry_id > entry_id && end_inclusive.is_none())
+            {
+                return Ok(CopyProgress::Done);
+            }
+            if charge_byte_budget(byte_budget, entry.payload.len()) {
+                return Ok(CopyProgress::BudgetHit);
+            }
+            local.recovery_add_entry(
+                meta.ledger_id,
+                entry.entry_id,
+                entry.lac,
+                entry.payload,
+                &meta.master_key,
+            )?;
+            if !entry_interval.is_zero() {
+                thread::sleep(entry_interval);
+            }
+            entry_id = entry.entry_id.saturating_add(1);
         }
 
         if end_inclusive.is_none() && entry_id.saturating_sub(start) > 1_000_000 {
@@ -178,17 +193,22 @@ fn charge_byte_budget(budget: &mut Option<usize>, nbytes: usize) -> bool {
     false
 }
 
-fn read_from_sources(
+fn read_batch_from_sources(
     sources: &[&dyn Bookie],
     ledger_id: u64,
-    entry_id: u64,
-) -> Option<open_ledger::Entry> {
+    from_entry_id: u64,
+) -> Vec<open_ledger::Entry> {
     for src in sources {
-        if let Ok(entry) = src.read_entry(ledger_id, entry_id) {
-            return Some(entry);
+        if let Ok(batch) = src.read_entries(ledger_id, from_entry_id, COPY_READ_BATCH) {
+            if !batch.is_empty() {
+                return batch;
+            }
+        }
+        if let Ok(entry) = src.read_entry(ledger_id, from_entry_id) {
+            return vec![entry];
         }
     }
-    None
+    Vec::new()
 }
 
 fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bool {

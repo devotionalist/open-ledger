@@ -1,5 +1,8 @@
 //! Blocking gRPC helpers for AutoRecovery workers.
+//!
+//! Holds one [`Channel`] per [`RemoteBookie`] and reconnects only on transport failure.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,74 +19,100 @@ pub mod pb {
 
 use pb::bookie_client::BookieClient;
 use pb::{
-    CreateLedgerRequest, FenceLedgerRequest, ListEntriesRequest, ReadEntryRequest,
-    RecoveryAddEntryRequest,
+    CreateLedgerRequest, FenceLedgerRequest, ListEntriesRequest, ReadEntriesRequest,
+    ReadEntryRequest, RecoveryAddEntryRequest,
 };
 
 /// Thin blocking client for the RPCs AutoRecovery needs.
 pub struct RemoteBookie {
     rt: Runtime,
     addr: String,
+    channel: Mutex<Channel>,
 }
 
 impl RemoteBookie {
-    /// Dial `http://host:port`.
+    /// Dial `http://host:port` and keep the channel for subsequent RPCs.
     pub fn connect(addr: impl Into<String>) -> Result<Self> {
         let addr = normalize_addr(addr.into());
         let rt = Runtime::new().map_err(Error::Io)?;
-        // Eager connect check.
-        let _ = rt.block_on(connect_channel(&addr))?;
-        Ok(Self { rt, addr })
+        let channel = rt.block_on(connect_channel(&addr))?;
+        Ok(Self {
+            rt,
+            addr,
+            channel: Mutex::new(channel),
+        })
     }
 
-    fn client(&self) -> Result<BookieClient<Channel>> {
+    /// Run `op` on the cached channel; on transport failure, redial once and retry.
+    fn call<T>(
+        &self,
+        mut op: impl FnMut(&mut BookieClient<Channel>) -> std::result::Result<T, Status>,
+    ) -> Result<T> {
+        let cached = self.channel.lock().expect("remote bookie channel").clone();
+        match op(&mut BookieClient::new(cached)) {
+            Ok(v) => return Ok(v),
+            Err(status) if is_transport_err(&status) => {}
+            Err(status) => return Err(map_status(status)),
+        }
         let ch = self.rt.block_on(connect_channel(&self.addr))?;
-        Ok(BookieClient::new(ch))
+        *self.channel.lock().expect("remote bookie channel") = ch.clone();
+        op(&mut BookieClient::new(ch)).map_err(map_status)
     }
 
     /// Create ledger on this bookie (idempotent when already present with same key).
     pub fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
-        let mut c = self.client()?;
-        match self.rt.block_on(c.create_ledger(Request::new(CreateLedgerRequest {
-            ledger_id,
-            master_key: master_key.to_vec(),
-        }))) {
-            Ok(_) => Ok(()),
-            Err(status) if status.code() == Code::AlreadyExists => Ok(()),
-            Err(status) => Err(map_status(status)),
+        let master_key = master_key.to_vec();
+        match self.call(|c| {
+            self.rt.block_on(c.create_ledger(Request::new(CreateLedgerRequest {
+                ledger_id,
+                master_key: master_key.clone(),
+            })))
+        }) {
+            Ok(_) | Err(Error::AlreadyExists(_)) => Ok(()),
+            Err(err) => Err(err),
         }
     }
 
     /// List entry ids on this bookie.
     pub fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
-        let mut c = self.client()?;
-        let resp = self
-            .rt
-            .block_on(c.list_entries(Request::new(ListEntriesRequest { ledger_id })))
-            .map_err(map_status)?;
+        let resp = self.call(|c| {
+            self.rt
+                .block_on(c.list_entries(Request::new(ListEntriesRequest { ledger_id })))
+        })?;
         Ok(resp.into_inner().entry_ids)
     }
 
     /// Read one entry.
     pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
-        let mut c = self.client()?;
-        let resp = self
-            .rt
-            .block_on(c.read_entry(Request::new(ReadEntryRequest {
+        let resp = self.call(|c| {
+            self.rt.block_on(c.read_entry(Request::new(ReadEntryRequest {
                 ledger_id,
                 entry_id,
             })))
-            .map_err(map_status)?;
+        })?;
         let e = resp
             .into_inner()
             .entry
             .ok_or_else(|| Error::Codec("empty ReadEntryResponse".into()))?;
-        Ok(Entry::new(
-            e.ledger_id,
-            e.entry_id,
-            e.lac,
-            Bytes::from(e.payload),
-        ))
+        Ok(entry_from_pb(e))
+    }
+
+    /// Read up to `max` entries with `entry_id >= from_entry_id` (gaps skipped).
+    pub fn read_entries(
+        &self,
+        ledger_id: LedgerId,
+        from_entry_id: EntryId,
+        max: u32,
+    ) -> Result<Vec<Entry>> {
+        let resp = self.call(|c| {
+            self.rt
+                .block_on(c.read_entries(Request::new(ReadEntriesRequest {
+                    ledger_id,
+                    from_entry_id,
+                    max,
+                })))
+        })?;
+        Ok(resp.into_inner().entries.into_iter().map(entry_from_pb).collect())
     }
 
     /// Recovery add onto this bookie.
@@ -95,30 +124,36 @@ impl RemoteBookie {
         payload: Bytes,
         master_key: &[u8],
     ) -> Result<()> {
-        let mut c = self.client()?;
-        self.rt
-            .block_on(c.recovery_add_entry(Request::new(RecoveryAddEntryRequest {
-                ledger_id,
-                entry_id,
-                lac,
-                payload: payload.to_vec(),
-                master_key: master_key.to_vec(),
-            })))
-            .map_err(map_status)
-            .map(|_| ())
+        let master_key = master_key.to_vec();
+        let payload = payload.to_vec();
+        self.call(|c| {
+            self.rt
+                .block_on(c.recovery_add_entry(Request::new(RecoveryAddEntryRequest {
+                    ledger_id,
+                    entry_id,
+                    lac,
+                    payload: payload.clone(),
+                    master_key: master_key.clone(),
+                })))
+        })
+        .map(|_| ())
     }
 
     /// Fence ledger on this bookie.
     pub fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
-        let mut c = self.client()?;
-        self.rt
-            .block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
+        let master_key = master_key.to_vec();
+        self.call(|c| {
+            self.rt.block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
                 ledger_id,
-                master_key: master_key.to_vec(),
+                master_key: master_key.clone(),
             })))
-            .map_err(map_status)
-            .map(|_| ())
+        })
+        .map(|_| ())
     }
+}
+
+fn entry_from_pb(e: pb::Entry) -> Entry {
+    Entry::new(e.ledger_id, e.entry_id, e.lac, Bytes::from(e.payload))
 }
 
 fn normalize_addr(addr: String) -> String {
@@ -136,6 +171,13 @@ async fn connect_channel(addr: &str) -> Result<Channel> {
         .connect()
         .await
         .map_err(|e| Error::InvalidArgument(format!("dial bookie: {e}")))
+}
+
+fn is_transport_err(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unavailable | Code::Cancelled | Code::DeadlineExceeded | Code::Unknown
+    )
 }
 
 fn map_status(status: Status) -> Error {

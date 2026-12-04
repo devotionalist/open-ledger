@@ -155,11 +155,11 @@ prepare（内存校验）
 
 因已 GC 的段前缀被丢弃，wipe `ledgers/` 再只靠剩余 journal 回放，无法重建只存在于已删段中的历史；该区间以 ledger 目录为准。
 
-Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**：调用方只登记并等 ticket，由 flusher 统一 `sync_all`；有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**）。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
+Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**：调用方只登记并等 ticket。Journal flusher **合批 append** 再一次 `sync_data`；两者在有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**），若约 1ms 无新到达则提前 flush。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
-吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 在后台线程发起 write-set 追加后立即返回，`confirm` 再等 Qa。`append_entry`、ensemble `createLedger`、recovery 的 fence / `readLastConfirmed` / probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
+吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry`、ensemble `createLedger`、recovery 的 fence / `readLastConfirmed` / probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 
-Bookie 热路径对内存 ledger 状态与 `entries.bin` / `index.bin` FD 缓存按 ledger **分片**（读路径复用 FD）；force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 耐久 RPC 走专用 WorkPool；纯内存 RPC 在 reactor 内联完成。
+Bookie 热路径对内存 ledger 状态与 `entries.bin` / `index.bin` FD 缓存按 ledger **分片**（读路径复用 FD）；force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 耐久 RPC 走专用 WorkPool；纯内存 RPC 在 reactor 内联完成。AutoRecovery 按地址复用 gRPC channel，并用 `ReadEntries` 批量复制。
 
 `entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
 

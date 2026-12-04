@@ -28,7 +28,7 @@ openledgerd BookieService (tonic async_trait)
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+work-pool`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。
-- **Group commit**：journal 与 entries 各有独立 flusher 线程——调用方只等 ticket；有工作后攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64）（`0` = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；`BookieState` 与 entry FD 缓存按 ledger id **分片**；checkpoint 推进仍全局有序，并可合并磁盘重写（约 1 MiB）。读路径复用缓存 FD；force 走 `sync_data`；journal 段 GC 异步。每个耐久 RPC 仍须等到覆盖本条的 force 完成后再 Finish。客户端优先 `PipelineWriter` / 异步多 in-flight（`submit` 不等 Qa，`confirm` 再等），才能填满合批窗口。
+- **Group commit**：journal 与 entries 各有独立 flusher 线程——调用方只等 ticket；journal flusher **合批 append** 再一次 `sync_data`。两者攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64），约 1ms 静默则提前 flush（`0` delay = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；`BookieState` 与 entry FD 缓存按 ledger id **分片**；checkpoint 推进仍全局有序，并可合并磁盘重写（约 1 MiB）。读路径复用缓存 FD；force 走 `sync_data`；journal 段 GC 异步。每个耐久 RPC 仍须等到覆盖本条的 force 完成后再 Finish。客户端优先 `PipelineWriter` / 异步多 in-flight（`submit` 走共享线程池，`confirm` 等 Qa），才能填满合批窗口。
 
 ## Go 客户端（`open-ledger-client-go`）
 

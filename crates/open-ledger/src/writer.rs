@@ -5,9 +5,8 @@
 //! correct, but serial waits cannot fill a group-commit batch.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
-use std::thread::JoinHandle;
-
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use bytes::Bytes;
 
 use crate::client::{
@@ -111,9 +110,63 @@ impl<'a> LedgerWriter<'a> {
     }
 }
 
+type PipeJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Process-wide worker pool for [`PipelineWriter::submit`] (avoids one OS thread per entry).
+fn pipe_pool() -> &'static Sender<PipeJob> {
+    static POOL: OnceLock<Sender<PipeJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PipeJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get().saturating_mul(2).max(4))
+            .unwrap_or(4);
+        for i in 0..n {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("ol-pipe-pool-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.lock().expect("pipe pool rx").recv() {
+                        job();
+                    }
+                })
+                .expect("spawn pipe pool worker");
+        }
+        tx
+    })
+}
+
+/// One-shot result cell filled by a pipe-pool job; join via [`PipeSlot::wait`].
+struct PipeSlot<T> {
+    value: Mutex<Option<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T> PipeSlot<T> {
+    fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn set(&self, v: T) {
+        *self.value.lock().expect("pipe slot") = Some(v);
+        self.cv.notify_one();
+    }
+
+    fn wait(self: &Arc<Self>) -> T {
+        let mut g = self.value.lock().expect("pipe slot");
+        while g.is_none() {
+            g = self.cv.wait(g).expect("pipe slot cv");
+        }
+        g.take().expect("pipe slot value")
+    }
+}
+
 /// Pipelined single-writer handle (preferred for throughput).
 ///
-/// [`Self::submit`] fires the write-set append on a background thread and returns
+/// [`Self::submit`] schedules the write-set append on a shared background pool and returns
 /// immediately so multiple entries can be in flight (fills bookie group commit).
 /// [`Self::confirm`] joins that work, then advances LAC contiguously via
 /// [`advance_lac`]. Ensemble change is blocked while any add is pending
@@ -127,7 +180,7 @@ pub struct PipelineWriter<'a> {
     pending: BTreeSet<EntryId>,
     completed: BTreeSet<EntryId>,
     /// Background Qa waits started by [`Self::submit`].
-    inflight: HashMap<EntryId, JoinHandle<Result<usize>>>,
+    inflight: HashMap<EntryId, Arc<PipeSlot<Result<usize>>>>,
 }
 
 impl<'a> PipelineWriter<'a> {
@@ -208,14 +261,15 @@ impl<'a> PipelineWriter<'a> {
         let bookies = Arc::clone(&self.bookies);
         let meta = self.meta.clone();
         let lac = self.lac;
-        let handle = std::thread::Builder::new()
-            .name(format!("ol-pipe-{entry_id}"))
-            .spawn(move || {
+        let slot = Arc::new(PipeSlot::new());
+        let slot_job = Arc::clone(&slot);
+        pipe_pool()
+            .send(Box::new(move || {
                 let map = bookie_refs(&bookies);
-                append_entry(&map, &meta, entry_id, lac, payload)
-            })
-            .map_err(Error::Io)?;
-        self.inflight.insert(entry_id, handle);
+                slot_job.set(append_entry(&map, &meta, entry_id, lac, payload));
+            }))
+            .map_err(|_| Error::InvalidArgument("pipeline worker pool closed".into()))?;
+        self.inflight.insert(entry_id, slot);
         Ok(entry_id)
     }
 
@@ -247,12 +301,10 @@ impl<'a> PipelineWriter<'a> {
     }
 
     fn join_inflight(&mut self, entry_id: EntryId) -> Result<usize> {
-        let handle = self.inflight.remove(&entry_id).ok_or_else(|| {
+        let slot = self.inflight.remove(&entry_id).ok_or_else(|| {
             Error::InvalidArgument(format!("entry {entry_id} has no in-flight append"))
         })?;
-        handle
-            .join()
-            .map_err(|_| Error::InvalidArgument(format!("pipeline join panicked for {entry_id}")))?
+        slot.wait()
     }
 
     /// Append a new fragment starting at the next unissued entry id.
@@ -298,9 +350,9 @@ impl<'a> PipelineWriter<'a> {
 
 impl Drop for PipelineWriter<'_> {
     fn drop(&mut self) {
-        // Best-effort join so background adds do not outlive the process silently.
-        for (_, handle) in std::mem::take(&mut self.inflight) {
-            let _ = handle.join();
+        // Best-effort wait so background adds do not outlive the process silently.
+        for (_, slot) in std::mem::take(&mut self.inflight) {
+            let _ = slot.wait();
         }
     }
 }

@@ -141,6 +141,14 @@ impl EntriesBatch {
     }
 }
 
+/// One journal record waiting for batched write + covering `sync_data`.
+struct JournalAppendReq {
+    bytes: Vec<u8>,
+    /// Set by the flusher after write + sync (`Ok(end_off)` or error message).
+    outcome: Mutex<Option<std::result::Result<u64, String>>>,
+    cv: Condvar,
+}
+
 /// Shared force state for journal group commit (offsets are **global** across segments).
 struct JournalForceState {
     /// Global byte end of all journal data.
@@ -151,6 +159,8 @@ struct JournalForceState {
     active_start: u64,
     /// Waiters blocked in [`GroupJournal::append_force`].
     waiters: usize,
+    /// Records queued for the flusher to write then force.
+    pending: VecDeque<Arc<JournalAppendReq>>,
     /// Skip the batch delay on the next flush (shutdown / [`GroupJournal::force_all`]).
     kick: bool,
     /// Flusher thread should exit once durable catch-up is done.
@@ -292,6 +302,7 @@ impl GroupJournal {
                 forced_off: tip,
                 active_start,
                 waiters: 0,
+                pending: VecDeque::new(),
                 kick: false,
                 shutdown: false,
                 last_err: None,
@@ -324,56 +335,46 @@ impl GroupJournal {
         })
     }
 
-    /// Append `bytes` and block until the flusher's `sync_data` covers global `end_off`.
+    /// Enqueue `bytes` for batched write; block until flusher write + `sync_data` cover it.
     fn append_force(&self, bytes: &[u8]) -> Result<u64> {
-        let end_off = {
-            let mut f = self.inner.file.lock().expect("journal file");
+        let req = Arc::new(JournalAppendReq {
+            bytes: bytes.to_vec(),
+            outcome: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        {
             let mut st = self.inner.force.lock().expect("journal force");
-            if self.inner.batch.max_segment_bytes > 0 {
-                let local = f.seek(SeekFrom::End(0))?;
-                if local >= self.inner.batch.max_segment_bytes {
-                    JournalShared::rotate_locked(&mut f, &mut st, &self.inner.dir)?;
-                }
-            }
-            f.seek(SeekFrom::End(0))?;
-            f.write_all(bytes)?;
-            let local_end = f.stream_position()?;
-            let end = st.active_start + local_end;
-            st.written_off = end;
+            st.pending.push_back(Arc::clone(&req));
             st.waiters += 1;
             st.last_err = None;
             self.inner.cv.notify_all();
-            end
-        };
-
-        let mut st = self.inner.force.lock().expect("journal force");
-        loop {
-            if let Some(msg) = st.last_err.clone() {
-                st.waiters = st.waiters.saturating_sub(1);
-                return Err(Error::Io(std::io::Error::other(msg)));
-            }
-            if st.forced_off >= end_off {
-                st.waiters = st.waiters.saturating_sub(1);
-                return Ok(end_off);
-            }
-            st = self.inner.cv.wait(st).expect("journal cv");
         }
+
+        let mut outcome = req.outcome.lock().expect("append outcome");
+        while outcome.is_none() {
+            outcome = req.cv.wait(outcome).expect("append cv");
+        }
+        let res = outcome.take().expect("append outcome set");
+        {
+            let mut st = self.inner.force.lock().expect("journal force");
+            st.waiters = st.waiters.saturating_sub(1);
+        }
+        res.map_err(|msg| Error::Io(std::io::Error::other(msg)))
     }
 
     /// Kick the flusher and wait until durable catch-up (graceful shutdown).
     fn force_all(&self) -> Result<()> {
         let mut st = self.inner.force.lock().expect("journal force");
-        if st.forced_off >= st.written_off {
+        if st.forced_off >= st.written_off && st.pending.is_empty() {
             return Ok(());
         }
         st.kick = true;
         self.inner.cv.notify_all();
-        let target = st.written_off;
         loop {
             if let Some(msg) = st.last_err.clone() {
                 return Err(Error::Io(std::io::Error::other(msg)));
             }
-            if st.forced_off >= target {
+            if st.forced_off >= st.written_off && st.pending.is_empty() {
                 return Ok(());
             }
             st = self.inner.cv.wait(st).expect("journal cv");
@@ -471,71 +472,89 @@ impl JournalShared {
         Ok(())
     }
 
-    /// Dedicated flusher: coalesce up to delay / max_records after work appears.
+    /// Dedicated flusher: drain pending appends in a batch, then one `sync_data`.
     fn flush_loop(&self) {
         loop {
-            let (sync_to, waiters) = {
+            let (batch, waiters) = {
                 let mut st = self.force.lock().expect("journal force");
                 loop {
-                    if st.shutdown && st.written_off <= st.forced_off {
+                    if st.shutdown && st.pending.is_empty() && st.written_off <= st.forced_off {
                         return;
                     }
-                    if st.written_off > st.forced_off {
+                    if !st.pending.is_empty() {
                         break;
                     }
                     st = self.cv.wait(st).expect("journal cv");
                 }
 
-                let kick = st.kick;
-                st.kick = false;
-                let delay = self.batch.max_delay;
-                // Coalesce from first pending work so staggered waiters still batch.
-                if !kick
-                    && !delay.is_zero()
-                    && st.waiters < self.batch.max_records
-                    && !st.shutdown
-                {
-                    let deadline = Instant::now() + delay;
-                    while st.waiters < self.batch.max_records
-                        && st.written_off > st.forced_off
-                        && !st.shutdown
-                        && !st.kick
-                    {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let (guard, _) = self
-                            .cv
-                            .wait_timeout(st, deadline.saturating_duration_since(now))
-                            .expect("journal cv");
-                        st = guard;
-                    }
-                    st.kick = false;
-                }
+                st = coalesce_group_commit(
+                    &self.cv,
+                    st,
+                    self.batch.max_delay,
+                    self.batch.max_records,
+                    |s| s.waiters,
+                    |s| !s.pending.is_empty(),
+                    |s| s.pending.len(),
+                );
 
                 let waiters = st.waiters as u64;
-                (st.written_off, waiters)
+                let batch: Vec<Arc<JournalAppendReq>> = st.pending.drain(..).collect();
+                (batch, waiters)
             };
 
-            // Lock order: never hold `force` while taking `file` (append holds file→force).
-            // Append-only journal: `sync_data` (fdatasync) is enough for payload durability.
-            let sync_res = self.file.lock().expect("journal file").sync_data();
+            // Lock order: file then force (same as rotate).
+            let write_res = self.write_pending_batch(&batch);
+            let sync_res = match &write_res {
+                Ok(_) => self
+                    .file
+                    .lock()
+                    .expect("journal file")
+                    .sync_data()
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.clone()),
+            };
 
             let mut st = self.force.lock().expect("journal force");
-            match sync_res {
-                Ok(()) => {
-                    st.forced_off = sync_to.max(st.forced_off);
+            match (write_res, sync_res) {
+                (Ok(ends), Ok(())) => {
+                    st.forced_off = st.written_off.max(st.forced_off);
                     self.force_total.fetch_add(1, Ordering::Relaxed);
                     self.force_waiters_sum
                         .fetch_add(waiters, Ordering::Relaxed);
+                    finish_append_batch(batch, Ok(ends));
                 }
-                Err(e) => {
-                    st.last_err = Some(e.to_string());
+                (Err(e), _) | (Ok(_), Err(e)) => {
+                    st.last_err = Some(e.clone());
+                    finish_append_batch(batch, Err(e));
                 }
             }
             self.cv.notify_all();
         }
+    }
+
+    /// Write queued records under file→force lock order; returns each record's global end offset.
+    fn write_pending_batch(
+        &self,
+        batch: &[Arc<JournalAppendReq>],
+    ) -> std::result::Result<Vec<u64>, String> {
+        let mut f = self.file.lock().expect("journal file");
+        let mut st = self.force.lock().expect("journal force");
+        let mut ends = Vec::with_capacity(batch.len());
+        for req in batch {
+            if self.batch.max_segment_bytes > 0 {
+                let local = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+                if local >= self.batch.max_segment_bytes {
+                    Self::rotate_locked(&mut f, &mut st, &self.dir).map_err(|e| e.to_string())?;
+                }
+            }
+            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            f.write_all(&req.bytes).map_err(|e| e.to_string())?;
+            let local_end = f.stream_position().map_err(|e| e.to_string())?;
+            let end = st.active_start + local_end;
+            st.written_off = end;
+            ends.push(end);
+        }
+        Ok(ends)
     }
 
     /// Background sealed-segment reclaim (off the mutate hot path).
@@ -597,6 +616,99 @@ struct EntriesForceState {
     /// Flusher thread should exit once durable catch-up is done.
     shutdown: bool,
     last_err: Option<String>,
+}
+
+/// Shared kick/shutdown accessors for journal and entries force state.
+trait HasGroupCommitFlags {
+    fn take_kick(&mut self) -> bool;
+    fn peek_kick(&self) -> bool;
+    fn is_shutdown(&self) -> bool;
+}
+
+macro_rules! impl_group_commit_flags {
+    ($ty:ty) => {
+        impl HasGroupCommitFlags for $ty {
+            fn take_kick(&mut self) -> bool {
+                std::mem::take(&mut self.kick)
+            }
+            fn peek_kick(&self) -> bool {
+                self.kick
+            }
+            fn is_shutdown(&self) -> bool {
+                self.shutdown
+            }
+        }
+    };
+}
+impl_group_commit_flags!(JournalForceState);
+impl_group_commit_flags!(EntriesForceState);
+
+/// Wake append waiters with per-record end offsets, or the same error for the whole batch.
+fn finish_append_batch(
+    batch: Vec<Arc<JournalAppendReq>>,
+    result: std::result::Result<Vec<u64>, String>,
+) {
+    match result {
+        Ok(ends) => {
+            for (req, end) in batch.into_iter().zip(ends) {
+                *req.outcome.lock().expect("append outcome") = Some(Ok(end));
+                req.cv.notify_one();
+            }
+        }
+        Err(e) => {
+            for req in batch {
+                *req.outcome.lock().expect("append outcome") = Some(Err(e.clone()));
+                req.cv.notify_one();
+            }
+        }
+    }
+}
+
+/// Coalesce until `max_records`, `max_delay`, kick/shutdown, or a quiet slice with no new work.
+///
+/// Under load, waiters keep arriving and we hold until the deadline / cap. When arrivals
+/// pause for ~1ms (or the remaining delay), flush early to cut thin-batch p99.
+fn coalesce_group_commit<'a, S>(
+    cv: &Condvar,
+    mut st: MutexGuard<'a, S>,
+    max_delay: Duration,
+    max_records: usize,
+    waiters: impl Fn(&S) -> usize,
+    has_work: impl Fn(&S) -> bool,
+    work_mark: impl Fn(&S) -> usize,
+) -> MutexGuard<'a, S>
+where
+    S: HasGroupCommitFlags,
+{
+    if st.take_kick() || max_delay.is_zero() || waiters(&st) >= max_records || st.is_shutdown() {
+        return st;
+    }
+    let deadline = Instant::now() + max_delay;
+    let quiet = Duration::from_millis(1).min(max_delay);
+    let mut last_waiters = waiters(&st);
+    let mut last_mark = work_mark(&st);
+    while waiters(&st) < max_records && has_work(&st) && !st.is_shutdown() && !st.peek_kick() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, timed_out) = cv
+            .wait_timeout(st, quiet.min(remaining))
+            .expect("group commit cv");
+        st = guard;
+        if st.peek_kick() || st.is_shutdown() {
+            break;
+        }
+        let w = waiters(&st);
+        let mark = work_mark(&st);
+        if timed_out.timed_out() && w == last_waiters && mark == last_mark {
+            break;
+        }
+        last_waiters = w;
+        last_mark = mark;
+    }
+    let _ = st.take_kick();
+    st
 }
 
 /// Shared entries force state for waiters and the flusher thread.
@@ -731,33 +843,15 @@ impl EntriesShared {
                     st = self.cv.wait(st).expect("entries cv");
                 }
 
-                let kick = st.kick;
-                st.kick = false;
-                let delay = self.batch.max_delay;
-                // Coalesce from first dirty path so ordered apply after journal still batches.
-                if !kick
-                    && !delay.is_zero()
-                    && st.waiters < self.batch.max_records
-                    && !st.shutdown
-                {
-                    let deadline = Instant::now() + delay;
-                    while st.waiters < self.batch.max_records
-                        && !st.dirty.is_empty()
-                        && !st.shutdown
-                        && !st.kick
-                    {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let (guard, _) = self
-                            .cv
-                            .wait_timeout(st, deadline.saturating_duration_since(now))
-                            .expect("entries cv");
-                        st = guard;
-                    }
-                    st.kick = false;
-                }
+                st = coalesce_group_commit(
+                    &self.cv,
+                    st,
+                    self.batch.max_delay,
+                    self.batch.max_records,
+                    |s| s.waiters,
+                    |s| !s.dirty.is_empty(),
+                    |s| s.next_ticket as usize,
+                );
 
                 let waiters = st.waiters as u64;
                 let paths: Vec<PathBuf> = st.dirty.drain().collect();

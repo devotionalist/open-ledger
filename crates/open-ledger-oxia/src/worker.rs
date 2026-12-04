@@ -15,6 +15,9 @@ use crate::observe::SharedObserver;
 use crate::registry::{BookieInfo, BookieRegistry};
 use crate::task::{delete_task, list_tasks, try_lock, unlock, RereplicateTask};
 
+/// Entries fetched per `ReadEntries` RPC while copying a fragment.
+const COPY_READ_BATCH: u32 = 64;
+
 /// Worker configuration.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -95,6 +98,8 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
             .into_iter()
             .map(|b| (b.bookie_id.clone(), b))
             .collect();
+        // One dial per source address for the whole tick (fence + copy).
+        let mut remotes: HashMap<String, RemoteBookie> = HashMap::new();
 
         // Clamp so a misconfigured 0 still makes progress each tick.
         let limit = self.config.max_tasks_per_tick.max(1);
@@ -128,8 +133,14 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
             started += 1;
             let started_at = std::time::Instant::now();
             let mut copied = CopyStats::default();
-            let result =
-                self.process_task(&task, &local, &by_id, &mut bytes_left, &mut copied);
+            let result = self.process_task(
+                &task,
+                &local,
+                &by_id,
+                &mut remotes,
+                &mut bytes_left,
+                &mut copied,
+            );
             unlock(self.coord.as_ref(), task.ledger_id);
             match result {
                 Ok(true) => {
@@ -171,6 +182,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         task: &RereplicateTask,
         local: &RemoteBookie,
         bookies: &HashMap<String, BookieInfo>,
+        remotes: &mut HashMap<String, RemoteBookie>,
         bytes_left: &mut Option<usize>,
         copied: &mut CopyStats,
     ) -> Result<bool> {
@@ -186,7 +198,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
 
             let is_last = frag_idx + 1 == meta.fragments.len();
             if meta.state == MetaState::Open && is_last {
-                meta = self.fence_open_tail(task, local, bookies, frag_idx)?;
+                meta = self.fence_open_tail(task, local, bookies, remotes, frag_idx)?;
             }
 
             let end = fragment_end(&meta, frag_idx);
@@ -197,6 +209,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                 end,
                 local,
                 bookies,
+                remotes,
                 &task.missing_bookie,
                 bytes_left,
                 copied,
@@ -233,6 +246,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         task: &RereplicateTask,
         local: &RemoteBookie,
         bookies: &HashMap<String, BookieInfo>,
+        remotes: &mut HashMap<String, RemoteBookie>,
         frag_idx: usize,
     ) -> Result<LedgerMeta> {
         // Grace then fence before touching the open tail (BK semantics).
@@ -246,7 +260,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                 continue;
             }
             if let Some(info) = bookies.get(bookie_id) {
-                if let Ok(remote) = RemoteBookie::connect(&info.address) {
+                if let Some(remote) = remote_for(remotes, info) {
                     let _ = remote.fence_ledger(task.ledger_id, &meta.master_key);
                 }
             }
@@ -263,6 +277,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         end_inclusive: Option<u64>,
         local: &RemoteBookie,
         bookies: &HashMap<String, BookieInfo>,
+        remotes: &mut HashMap<String, RemoteBookie>,
         missing: &str,
         bytes_left: &mut Option<usize>,
         copied: &mut CopyStats,
@@ -281,31 +296,43 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
 
         let mut entry_id = start;
         while !copy_done(meta, entry_id, end_inclusive) {
-            match read_from_sources(&sources, meta.ledger_id, entry_id) {
-                Some(entry) => {
-                    let nbytes = entry.payload.len();
-                    if charge_byte_budget(bytes_left, nbytes) {
-                        return Ok(false);
-                    }
-                    local.recovery_add_entry(
-                        meta.ledger_id,
-                        entry.entry_id,
-                        entry.lac,
-                        entry.payload,
-                        &meta.master_key,
-                    )?;
-                    copied.entries += 1;
-                    copied.bytes += nbytes as u64;
-                    if !self.config.entry_interval.is_zero() {
-                        thread::sleep(self.config.entry_interval);
-                    }
-                    entry_id += 1;
-                }
-                None if end_inclusive.is_some() => {
+            let batch = read_batch_from_sources(remotes, &sources, meta.ledger_id, entry_id);
+            if batch.is_empty() {
+                if end_inclusive.is_some() {
                     // Gap inside a known closed range: skip and keep scanning.
                     entry_id += 1;
+                    continue;
                 }
-                None => break,
+                break;
+            }
+
+            for entry in batch {
+                if entry.entry_id < entry_id {
+                    continue;
+                }
+                // Past end, or a hole on the open tail: stop (do not skip ahead).
+                if end_inclusive.is_some_and(|end| entry.entry_id > end)
+                    || (entry.entry_id > entry_id && end_inclusive.is_none())
+                {
+                    return Ok(true);
+                }
+                let nbytes = entry.payload.len();
+                if charge_byte_budget(bytes_left, nbytes) {
+                    return Ok(false);
+                }
+                local.recovery_add_entry(
+                    meta.ledger_id,
+                    entry.entry_id,
+                    entry.lac,
+                    entry.payload,
+                    &meta.master_key,
+                )?;
+                copied.entries += 1;
+                copied.bytes += nbytes as u64;
+                if !self.config.entry_interval.is_zero() {
+                    thread::sleep(self.config.entry_interval);
+                }
+                entry_id = entry.entry_id.saturating_add(1);
             }
 
             // Safety bound for open ledgers without end.
@@ -353,20 +380,38 @@ fn charge_byte_budget(budget: &mut Option<usize>, nbytes: usize) -> bool {
     false
 }
 
-fn read_from_sources(
+fn remote_for<'a>(
+    remotes: &'a mut HashMap<String, RemoteBookie>,
+    info: &BookieInfo,
+) -> Option<&'a RemoteBookie> {
+    if !remotes.contains_key(&info.address) {
+        remotes.insert(info.address.clone(), RemoteBookie::connect(&info.address).ok()?);
+    }
+    remotes.get(&info.address)
+}
+
+/// Prefer `ReadEntries` batches; fall back to single `ReadEntry` if needed.
+fn read_batch_from_sources(
+    remotes: &mut HashMap<String, RemoteBookie>,
     sources: &[&BookieInfo],
     ledger_id: u64,
-    entry_id: u64,
-) -> Option<open_ledger::Entry> {
+    from_entry_id: u64,
+) -> Vec<open_ledger::Entry> {
     for src in sources {
-        let Ok(remote) = RemoteBookie::connect(&src.address) else {
+        let Some(remote) = remote_for(remotes, src) else {
             continue;
         };
-        if let Ok(entry) = remote.read_entry(ledger_id, entry_id) {
-            return Some(entry);
+        if let Ok(batch) = remote.read_entries(ledger_id, from_entry_id, COPY_READ_BATCH) {
+            if !batch.is_empty() {
+                return batch;
+            }
+        }
+        // Empty batch / error: try a single read before the next source.
+        if let Ok(entry) = remote.read_entry(ledger_id, from_entry_id) {
+            return vec![entry];
         }
     }
-    None
+    Vec::new()
 }
 
 fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bool {
