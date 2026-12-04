@@ -1,7 +1,5 @@
 //! In-memory bookie. Same add / fence / recovery-add rules as [`crate::LocalBookie`], without a journal.
 
-use std::sync::Mutex;
-
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
@@ -10,9 +8,11 @@ use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
 /// Process-local bookie. State does not survive a restart.
+///
+/// Uses the same sharded [`BookieState`] as [`crate::LocalBookie`] (no outer map lock).
 #[derive(Debug, Default)]
 pub struct MemoryBookie {
-    inner: Mutex<BookieState>,
+    state: BookieState,
 }
 
 impl MemoryBookie {
@@ -22,9 +22,8 @@ impl MemoryBookie {
     }
 
     fn submit(&self, rec: Rec) -> Result<()> {
-        let mut g = self.inner.lock().expect("memory bookie");
-        if g.prepare(&rec)? {
-            g.apply(rec)?;
+        if self.state.prepare(&rec)? {
+            self.state.apply(rec)?;
         }
         Ok(())
     }
@@ -75,10 +74,7 @@ impl Bookie for MemoryBookie {
     }
 
     fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .read_entry(ledger_id, entry_id)
+        self.state.read_entry(ledger_id, entry_id)
     }
 
     fn read_entries(
@@ -87,17 +83,11 @@ impl Bookie for MemoryBookie {
         from_entry_id: EntryId,
         max: usize,
     ) -> Result<Vec<Entry>> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .read_entries(ledger_id, from_entry_id, max)
+        self.state.read_entries(ledger_id, from_entry_id, max)
     }
 
     fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .list_entries(ledger_id)
+        self.state.list_entries(ledger_id)
     }
 
     fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
@@ -116,24 +106,15 @@ impl Bookie for MemoryBookie {
     }
 
     fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .read_last_confirmed(ledger_id)
+        self.state.read_last_confirmed(ledger_id)
     }
 
     fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .last_entry_id(ledger_id)
+        self.state.last_entry_id(ledger_id)
     }
 
     fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
-        self.inner
-            .lock()
-            .expect("memory bookie")
-            .is_fenced(ledger_id)
+        self.state.is_fenced(ledger_id)
     }
 
     fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
@@ -205,6 +186,24 @@ mod tests {
             b.add_entry(9, 0, -1, Bytes::from_static(b"a"), KEY),
             Err(Error::Fenced(9))
         ));
+    }
+
+    #[test]
+    fn concurrent_creates_across_ledgers() {
+        let b = MemoryBookie::new();
+        std::thread::scope(|scope| {
+            for id in 1..=64u64 {
+                let b = &b;
+                scope.spawn(move || {
+                    b.create_ledger(id, KEY).unwrap();
+                    b.add_entry(id, 0, -1, Bytes::from_static(b"x"), KEY)
+                        .unwrap();
+                });
+            }
+        });
+        for id in 1..=64u64 {
+            assert_eq!(b.last_entry_id(id).unwrap(), 0);
+        }
     }
 }
 

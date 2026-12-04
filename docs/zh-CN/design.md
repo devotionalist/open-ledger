@@ -62,7 +62,7 @@ LedgerMeta {
 
 第一个 fragment 的 `firstEntryId` 为 0。换 ensemble 只追加 fragment，`firstEntryId` 必须大于上一段，历史 fragment 不改。
 
-**ledgerId 发号（本仓权威）**：Client 先从 OL Metadata（`/open-ledger/…` 下序列键 / snowflake）取唯一 id，再写 `LedgerMeta` OPEN。上游 Broker（如 open-message）**不得**另发冲突号。Create 宜写 `createdAtMs`；`MarkOrphan` 置 `orphanMarked`。
+**ledgerId 发号（本仓权威）**：Client 调 [`LedgerMetaStore::allocate_ledger_id`]（`/open-ledger/seq/ledger_id` 单调序列）再写 `LedgerMeta` OPEN——优先 [`create_open_ledger_allocated`]。上游 Broker（如 open-message）**不得**另发冲突号。Create 写 `createdAtMs`；`MarkOrphan` 置 `orphanMarked`。
 
 `MemoryMetaStore` 是测试用的进程内 CAS。生产环境用 Oxia（`OxiaMetaStore`）：`LedgerMeta.meta_version` ↔ Oxia `version_id`。键布局见 `open_ledger::keys`（`/open-ledger/ledgers/...`、bookie registry、underreplicated、election）。
 
@@ -149,7 +149,7 @@ prepare（内存校验）
   仅当相对上次 fsync 的滞后达到约 1 MiB（或 flush / 轮转驱动的 GC 追赶）时才重写 checkpoint 文件
 ```
 
-因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 文件尚未追上时崩溃，重启从**盘上** checkpoint 回放（可能更长一段后缀）；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 按内存重写 `entries.bin` 与 `index.bin`（整理），热路径禁止这么做。
+因此正常返回时，ledger 目录已经追上 journal，重启不必再回放这条记录。若在 journal fsync 之后、checkpoint 文件尚未追上时崩溃，重启从**盘上** checkpoint 回放（可能更长一段后缀）；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 重写 `entries.bin` 与 `index.bin`：仅有 offset 的 slot **流式拷贝** 原文件中的 OLE2 字节（不必整库 hydrate）；热路径禁止整 ledger 重写。
 
 **Journal 轮转 + GC（BookKeeper 风格）：** 当活动段达到 `JournalBatch::max_segment_bytes`（默认 **64 MiB**；`0` 关闭）时，bookie 滚动新的 `journal-{globalTip}.log`。段 GC **只看盘上 checkpoint**（不用超前于文件的内存游标）。末端偏移 `<=` 该值的已密封段会被删除。只丢已完全 checkpoint 的字节——它们已在 `ledgers/`。配置：`openledgerd --journal-max-segment-bytes`。
 
@@ -157,13 +157,15 @@ prepare（内存校验）
 
 Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**：调用方只登记并等 ticket，由 flusher 统一 `sync_all`；有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**）。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
-吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 在后台线程发起 write-set 追加后立即返回，`confirm` 再等 Qa。`append_entry` 对 write set **并行** 联系 bookie。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
+吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 在后台线程发起 write-set 追加后立即返回，`confirm` 再等 Qa。`append_entry`、ensemble `createLedger`、recovery 的 fence / `readLastConfirmed` / probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 
-Bookie 热路径缓存 `entries.bin` / `index.bin` FD，force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。
+Bookie 热路径对内存 ledger 状态与 `entries.bin` / `index.bin` FD 缓存按 ledger **分片**（读路径复用 FD）；force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 耐久 RPC 走专用 WorkPool；纯内存 RPC 在 reactor 内联完成。
 
 `entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
 
 `index.bin` 以 `OLI1` 开头，后面是定长 24 字节小端记录 `entryId u64 | offset u64 | lac i64`，`offset` 为对应 OLE2 记录在 `entries.bin` 中的字节偏移。同一 `entryId` 可出现多次，加载时 **后写覆盖**。索引缺失或损坏时，打开会扫描 `entries.bin` 并重建。**LocalBookie** 在耐久追加后只保留 offset（+ lac），读路径 seek，不在 RAM 中保留全部 payload；**MemoryBookie** 始终保留 payload，不使用索引。
+
+**暂缓 — 共享 EntryLogger：** BookKeeper 式「多 ledger 共用一条 entry log」**当前不做**。前提是单 bookie **不会**同时有海量*活跃* ledger；按 ledger 的 `entries.bin` / `index.bin` + FD 缓存够用。仅当线上出现 FD 压力、顺序写带宽被碎片化、或单机数千热 ledger 时再评估。若做，需一并重做盘布局、checkpoint/回放与 GC，不是热路径小改。
 
 ## 6. Client
 
@@ -205,15 +207,15 @@ Writer 停写之后，把 metadata CAS 成 `CLOSED(lastEntryId = writer LAC)`。
 已是 CLOSED → 返回已有 lastEntryId
 
 CAS OPEN → IN_RECOVERY
-对所有 fragment 里出现过的 bookie 发 fenceLedger
+对所有 fragment 里出现过的 bookie **并行** 发 fenceLedger
 每个 fragment 都要满足 fence coverage，否则停在 IN_RECOVERY
 
-向最后一个 fragment 的 ensemble 读 readLastConfirmed
+向最后一个 fragment 的 ensemble **并行** 读 readLastConfirmed
   NotFound 视为 LAC = -1，算一次有效响应
   有效响应 >= Qa，取其中最大值 maxLac
 
 从 entryId = maxLac + 1 向前（**fenced recovery read**，BK #2614 / RecoveryReadsFence）：
-  对 write set 每个可达 bookie：先 fenceLedger，再 readEntry
+  对 write set **并行** probe：每个可达 bookie 先 fenceLedger，再 readEntry
   有一份完整 entry → recoveryAdd 到 write set，成功数 >= Qa，last = 该 id，继续
   write set 全部明确回答「没有」→ 停止（此时这些副本已 fenced，旧 writer 不能再把「没有」翻成成功 add）
   有 bookie 无响应，且没有任何一份 entry → NotEnoughBookies，不 CLOSED
@@ -272,3 +274,14 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 Worker **只补本机 bookie**（同 Pod）。k8s：Oxia STS×1 + bookie STS×8（每 Pod `openledgerd` + `openledger-autorecovery`）。
 
 M0 允许调用方使用 `E = Qw = Qa = 1`，API 和 metadata 仍然携带 E/Qw/Qa。
+
+## 10. Orphan ledger GC
+
+上层（如 open-message `LedgerIndex`）可能在 `Create` 成功后失败，留下 **从未被引用** 的 ledger。Orphan GC **在 open-ledger**（不在 broker）：
+
+1. **主路径：** [`mark_orphan`] → `orphanMarked=true` → grace（[`DEFAULT_ORPHAN_GRACE_MS`]，1h）后 [`reap_orphans`]：fence ensemble、关 meta、删 bookie 目录、删 meta。  
+2. **对账路径：** [`reap_orphans`] 传入 **完整** 上层引用 `HashSet`（禁止抽样）：快照中不存在且已过龄的 ledger 可不经 mark 回收。  
+3. **默认：** 不把 orphan 回收进 Index；上层重新 Create。  
+4. 同代完整 Index 导出中仍列出的 ledger 不得删除。
+
+API：`open_ledger::{mark_orphan, reap_orphans}`。细节见 `open-message/docs/design/22-orphan-gc.md`。

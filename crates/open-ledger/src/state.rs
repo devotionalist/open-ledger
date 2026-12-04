@@ -9,11 +9,15 @@
 //! payloads in RAM.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
 use crate::types::{Entry, EntryId, LedgerId};
+
+/// Shard count for per-ledger map locks (different ledgers avoid contending).
+const STATE_SHARDS: usize = 32;
 
 /// One stored entry: optional payload and/or durable file offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,36 +140,119 @@ impl Rec {
     }
 }
 
-/// Map of ledger ids to in-memory fragment state.
-#[derive(Debug, Default)]
+/// Map of ledger ids to in-memory fragment state (sharded mutexes).
+#[derive(Debug)]
 pub(crate) struct BookieState {
-    ledgers: BTreeMap<LedgerId, LedgerMem>,
+    shards: Box<[Mutex<BTreeMap<LedgerId, LedgerMem>>]>,
+}
+
+impl Default for BookieState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BookieState {
     /// Empty bookie state.
     pub(crate) fn new() -> Self {
-        Self::default()
+        let shards = (0..STATE_SHARDS)
+            .map(|_| Mutex::new(BTreeMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
     }
 
-    /// Borrow the ledger if present.
-    pub(crate) fn get(&self, ledger_id: LedgerId) -> Option<&LedgerMem> {
-        self.ledgers.get(&ledger_id)
+    fn shard_idx(ledger_id: LedgerId) -> usize {
+        (ledger_id as usize) % STATE_SHARDS
     }
 
-    /// Mutable borrow of the ledger if present.
-    pub(crate) fn get_mut(&mut self, ledger_id: LedgerId) -> Option<&mut LedgerMem> {
-        self.ledgers.get_mut(&ledger_id)
+    fn lock_shard(&self, ledger_id: LedgerId) -> MutexGuard<'_, BTreeMap<LedgerId, LedgerMem>> {
+        self.shards[Self::shard_idx(ledger_id)]
+            .lock()
+            .expect("state shard")
     }
 
-    /// Iterate all ledgers.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&LedgerId, &LedgerMem)> {
-        self.ledgers.iter()
+    /// Run `f` with a shared borrow of the ledger (shard locked for the call).
+    pub(crate) fn with_ledger<R>(
+        &self,
+        ledger_id: LedgerId,
+        f: impl FnOnce(&LedgerMem) -> R,
+    ) -> Result<R> {
+        let g = self.lock_shard(ledger_id);
+        let led = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
+        Ok(f(led))
+    }
+
+    /// Run `f` with a mutable borrow of the ledger.
+    pub(crate) fn with_ledger_mut<R>(
+        &self,
+        ledger_id: LedgerId,
+        f: impl FnOnce(&mut LedgerMem) -> R,
+    ) -> Result<R> {
+        let mut g = self.lock_shard(ledger_id);
+        let led = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
+        Ok(f(led))
+    }
+
+    /// Clone a ledger snapshot (tests / rebuild helpers).
+    pub(crate) fn get_cloned(&self, ledger_id: LedgerId) -> Option<LedgerMem> {
+        self.lock_shard(ledger_id).get(&ledger_id).cloned()
+    }
+
+    /// Visit every ledger (shards locked in index order to avoid deadlock).
+    pub(crate) fn for_each(&self, mut f: impl FnMut(LedgerId, &LedgerMem)) {
+        for shard in self.shards.iter() {
+            let g = shard.lock().expect("state shard");
+            for (id, led) in g.iter() {
+                f(*id, led);
+            }
+        }
+    }
+
+    /// Ledger count across shards.
+    pub(crate) fn ledger_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().expect("state shard").len())
+            .sum()
     }
 
     /// Insert a ledger loaded from disk (no journal prepare).
-    pub(crate) fn insert_loaded(&mut self, ledger_id: LedgerId, ledger: LedgerMem) {
-        self.ledgers.insert(ledger_id, ledger);
+    pub(crate) fn insert_loaded(&self, ledger_id: LedgerId, ledger: LedgerMem) {
+        self.lock_shard(ledger_id).insert(ledger_id, ledger);
+    }
+
+    /// Install payload into an offset-only slot (hydrate after disk read outside the lock).
+    pub(crate) fn install_payload(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.with_ledger_mut(ledger_id, |led| {
+            if let Some(slot) = led.entries.get_mut(&entry_id) {
+                if slot.payload.is_none() {
+                    slot.payload = Some(payload);
+                }
+            }
+        })
+    }
+
+    /// Disk offset for hydrate, or `None` if payload already present / entry absent.
+    pub(crate) fn hydrate_offset(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+    ) -> Result<Option<u64>> {
+        let g = self.lock_shard(ledger_id);
+        let led = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
+        let Some(slot) = led.entries.get(&entry_id) else {
+            return Ok(None);
+        };
+        if slot.payload.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(slot.require_offset(ledger_id, entry_id)?))
     }
 
     /// `Ok(true)` means the caller must persist `rec`. `Ok(false)` is an idempotent no-op.
@@ -173,10 +260,11 @@ impl BookieState {
     /// For [`Rec::Add`] conflict checks, the existing slot must already carry a payload
     /// ([`crate::LocalBookie`] hydrates from disk before calling prepare).
     pub(crate) fn prepare(&self, rec: &Rec) -> Result<bool> {
+        let g = self.lock_shard(rec.ledger_id());
         match rec {
             Rec::Create { master_key, .. } => {
                 require_key(master_key)?;
-                match self.ledgers.get(&rec.ledger_id()) {
+                match g.get(&rec.ledger_id()) {
                     None => Ok(true),
                     Some(led) if led.master_key == *master_key => Ok(false),
                     Some(_) => Err(Error::Unauthorized(rec.ledger_id())),
@@ -192,10 +280,7 @@ impl BookieState {
             } => {
                 require_key(master_key)?;
                 require_lac(*lac)?;
-                let led = self
-                    .ledgers
-                    .get(ledger_id)
-                    .ok_or(Error::NotFound(*ledger_id))?;
+                let led = g.get(ledger_id).ok_or(Error::NotFound(*ledger_id))?;
                 if led.master_key != *master_key {
                     return Err(Error::Unauthorized(*ledger_id));
                 }
@@ -223,7 +308,7 @@ impl BookieState {
                 master_key,
             } => {
                 require_key(master_key)?;
-                match self.ledgers.get(ledger_id) {
+                match g.get(ledger_id) {
                     None => Ok(true),
                     Some(led) if led.master_key != *master_key => {
                         Err(Error::Unauthorized(*ledger_id))
@@ -239,10 +324,7 @@ impl BookieState {
             } => {
                 require_key(master_key)?;
                 require_lac(*lac)?;
-                let led = self
-                    .ledgers
-                    .get(ledger_id)
-                    .ok_or(Error::NotFound(*ledger_id))?;
+                let led = g.get(ledger_id).ok_or(Error::NotFound(*ledger_id))?;
                 if led.master_key != *master_key {
                     return Err(Error::Unauthorized(*ledger_id));
                 }
@@ -252,7 +334,7 @@ impl BookieState {
                 Ok(led.explicit_lac != *lac)
             }
             Rec::Delete { ledger_id } => {
-                if self.ledgers.contains_key(ledger_id) {
+                if g.contains_key(ledger_id) {
                     Ok(true)
                 } else {
                     Err(Error::NotFound(*ledger_id))
@@ -262,20 +344,20 @@ impl BookieState {
     }
 
     /// Apply a committed [`Rec`] (journal replay and post-journal hot path).
-    pub(crate) fn apply(&mut self, rec: Rec) -> Result<()> {
+    pub(crate) fn apply(&self, rec: Rec) -> Result<()> {
+        let mut g = self.lock_shard(rec.ledger_id());
         match rec {
             Rec::Create {
                 ledger_id,
                 master_key,
             } => {
-                if let Some(led) = self.ledgers.get(&ledger_id) {
+                if let Some(led) = g.get(&ledger_id) {
                     if led.master_key != master_key {
                         return Err(Error::Unauthorized(ledger_id));
                     }
                     return Ok(());
                 }
-                self.ledgers
-                    .insert(ledger_id, empty_ledger(master_key, false));
+                g.insert(ledger_id, empty_ledger(master_key, false));
                 Ok(())
             }
             Rec::Add {
@@ -285,10 +367,7 @@ impl BookieState {
                 payload,
                 ..
             } => {
-                let led = self
-                    .ledgers
-                    .get_mut(&ledger_id)
-                    .ok_or(Error::NotFound(ledger_id))?;
+                let led = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
                 if let Some(existing) = led.entries.get(&entry_id) {
                     if let Some(ep) = existing.payload.as_ref() {
                         if ep.as_ref() != payload.as_ref() {
@@ -307,7 +386,7 @@ impl BookieState {
                 ledger_id,
                 master_key,
             } => {
-                match self.ledgers.get_mut(&ledger_id) {
+                match g.get_mut(&ledger_id) {
                     Some(led) => {
                         if led.master_key != master_key {
                             return Err(Error::Unauthorized(ledger_id));
@@ -315,128 +394,105 @@ impl BookieState {
                         led.fenced = true;
                     }
                     None => {
-                        self.ledgers
-                            .insert(ledger_id, empty_ledger(master_key, true));
+                        g.insert(ledger_id, empty_ledger(master_key, true));
                     }
                 }
                 Ok(())
             }
             Rec::ExplicitLac { ledger_id, lac, .. } => {
-                let led = self
-                    .ledgers
-                    .get_mut(&ledger_id)
-                    .ok_or(Error::NotFound(ledger_id))?;
+                let led = g.get_mut(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
                 led.explicit_lac = lac;
                 Ok(())
             }
             Rec::Delete { ledger_id } => {
-                self.ledgers.remove(&ledger_id);
+                g.remove(&ledger_id);
                 Ok(())
             }
         }
     }
 
-    /// Read one entry when payload is retained in memory.
-    pub(crate) fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        let slot = led.entries.get(&entry_id).ok_or(Error::NoSuchEntry {
-            ledger_id,
-            entry_id,
-        })?;
-        slot.to_entry(ledger_id, entry_id)
-            .ok_or(Error::InvalidArgument(
-                "entry payload not in memory; use LocalBookie disk read".into(),
-            ))
+    /// List stored entry ids in ascending order.
+    pub(crate) fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+        self.with_ledger(ledger_id, |led| led.entries.keys().copied().collect())
     }
 
-    /// Read up to `max` entries starting at `from_entry_id` (memory payloads only).
+    /// Read one entry that already has a payload in RAM (MemoryBookie).
+    pub(crate) fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+        self.with_ledger(ledger_id, |led| {
+            let slot = led.entries.get(&entry_id).ok_or(Error::NoSuchEntry {
+                ledger_id,
+                entry_id,
+            })?;
+            slot.to_entry(ledger_id, entry_id).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "entry {entry_id} on ledger {ledger_id} has no in-memory payload"
+                ))
+            })
+        })?
+    }
+
+    /// Entries with `entry_id >= from`, gaps skipped, at most `max` (payload required).
     pub(crate) fn read_entries(
         &self,
         ledger_id: LedgerId,
         from_entry_id: EntryId,
         max: usize,
     ) -> Result<Vec<Entry>> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        let mut out = Vec::new();
-        for (id, slot) in led.entries.range(from_entry_id..).take(max) {
-            let Some(e) = slot.to_entry(ledger_id, *id) else {
-                return Err(Error::InvalidArgument(
-                    "entry payload not in memory; use LocalBookie disk read".into(),
-                ));
-            };
-            out.push(e);
-        }
-        Ok(out)
-    }
-
-    /// List stored entry ids in ascending order.
-    pub(crate) fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        Ok(led.entries.keys().copied().collect())
+        self.with_ledger(ledger_id, |led| {
+            led.entries
+                .range(from_entry_id..)
+                .filter_map(|(id, slot)| slot.to_entry(ledger_id, *id))
+                .take(max)
+                .collect()
+        })
     }
 
     /// Max of piggybacked LAC on the last entry and explicit LAC (`-1` if empty).
     pub(crate) fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        let piggy = led
-            .entries
-            .iter()
-            .next_back()
-            .map(|(_, e)| e.lac)
-            .unwrap_or(-1);
-        Ok(piggy.max(led.explicit_lac))
+        self.with_ledger(ledger_id, |led| {
+            let piggy = led
+                .entries
+                .iter()
+                .next_back()
+                .map(|(_, e)| e.lac)
+                .unwrap_or(-1);
+            piggy.max(led.explicit_lac)
+        })
     }
 
     /// Highest stored entry id, or `-1` if the ledger has no entries.
     pub(crate) fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        Ok(led
-            .entries
-            .iter()
-            .next_back()
-            .map(|(id, _)| *id as i64)
-            .unwrap_or(-1))
+        self.with_ledger(ledger_id, |led| {
+            led.entries
+                .iter()
+                .next_back()
+                .map(|(id, _)| *id as i64)
+                .unwrap_or(-1)
+        })
     }
 
     /// Whether the ledger is fenced on this bookie.
     pub(crate) fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
-        let led = self
-            .ledgers
-            .get(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        Ok(led.fenced)
+        self.with_ledger(ledger_id, |led| led.fenced)
     }
 
     /// After LocalBookie persists an add, record offset and drop payload from RAM.
     pub(crate) fn set_entry_disk_loc(
-        &mut self,
+        &self,
         ledger_id: LedgerId,
         entry_id: EntryId,
         offset: u64,
         lac: i64,
     ) -> Result<()> {
-        let led = self
-            .ledgers
-            .get_mut(&ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?;
-        led.entries
-            .insert(entry_id, EntrySlot::with_offset(lac, offset));
-        Ok(())
+        self.with_ledger_mut(ledger_id, |led| {
+            led.entries
+                .insert(entry_id, EntrySlot::with_offset(lac, offset));
+        })
+    }
+
+    /// Master key clone for LedgerStore bridge.
+    pub(crate) fn master_key(&self, ledger_id: LedgerId) -> Result<Vec<u8>> {
+        self.with_ledger(ledger_id, |led| led.master_key.clone())
     }
 }
 

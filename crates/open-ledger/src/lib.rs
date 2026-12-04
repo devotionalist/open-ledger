@@ -19,6 +19,7 @@ pub mod keys;
 mod local;
 mod memory;
 mod meta;
+mod orphan;
 mod state;
 mod store;
 mod types;
@@ -26,13 +27,14 @@ mod writer;
 
 pub use client::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
-    create_open_ledger, read_entry_quorum, recover_ledger,
+    create_open_ledger, create_open_ledger_allocated, read_entry_quorum, recover_ledger,
 };
 pub use distribution::{fragment_for, write_quorum_covered, write_set};
 pub use error::{Error, Result};
 pub use local::{AdminSnapshot, EntriesBatch, JournalBatch, LedgerSummary, LocalBookie};
 pub use memory::MemoryBookie;
-pub use meta::{LedgerMeta, LedgerMetaStore, MemoryMetaStore};
+pub use meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
+pub use orphan::{mark_orphan, reap_orphans, DEFAULT_ORPHAN_GRACE_MS};
 pub use store::{Bookie, LedgerStore};
 pub use types::{
     BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, LedgerState, MetaState, Quorum,

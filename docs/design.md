@@ -61,7 +61,7 @@ LedgerMeta {
 
 The first fragment's `firstEntryId` is 0. Changing the ensemble only appends a fragment; `firstEntryId` must be greater than the previous segment's, and historical fragments are not modified.
 
-**ledgerId allocation (authoritative in this repo):** Client obtains a unique id from OL Metadata (sequence key / snowflake under `/open-ledger/…`) before writing `LedgerMeta` OPEN. Upstream brokers (e.g. open-message) **must not** mint conflicting ids. Prefer setting `createdAtMs` on Create; `MarkOrphan` sets `orphanMarked`.
+**ledgerId allocation (authoritative in this repo):** Client calls [`LedgerMetaStore::allocate_ledger_id`] (monotonic sequence at `/open-ledger/seq/ledger_id`) then writes `LedgerMeta` OPEN — prefer [`create_open_ledger_allocated`]. Upstream brokers (e.g. open-message) **must not** mint conflicting ids. Create sets `createdAtMs`; `MarkOrphan` sets `orphanMarked`.
 `MemoryMetaStore` is an in-process CAS for tests. Production uses Oxia (`OxiaMetaStore`): `LedgerMeta.meta_version` ↔ Oxia's `version_id`. Key layout is in `open_ledger::keys` (`/open-ledger/ledgers/...`, bookie registry, underreplicated, election).
 
 ### 3.2 Bookie-local
@@ -148,7 +148,7 @@ prepare (in-memory validation)
   (or on flush / rotate-driven GC catch-up)
 ```
 
-Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before the checkpoint file catches up, restart replays from the on-disk checkpoint (possibly a longer suffix); replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` from memory is allowed (compaction); the hot path must not do that.
+Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before the checkpoint file catches up, restart replays from the on-disk checkpoint (possibly a longer suffix); replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` is allowed: offset-only slots **stream-copy** OLE2 bytes from the existing file (no full payload hydrate); the hot path must not rewrite whole ledgers.
 
 **Journal rotate + GC (BookKeeper-style):** when the active segment reaches `JournalBatch::max_segment_bytes` (default **64 MiB**; `0` disables), the bookie rolls a new `journal-{globalTip}.log`. Segment GC uses the **on-disk** checkpoint only (never the ahead-of-file memory cursor). Sealed segments whose end offset is `<=` that value are deleted. Only fully checkpointed bytes are dropped — they already live under `ledgers/`. Configure via `openledgerd --journal-max-segment-bytes`.
 
@@ -156,13 +156,15 @@ Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying r
 
 Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**: callers only register work and wait on a ticket; the flusher alone performs `sync_all`, coalescing up to `max_delay` (default **5ms**) or `max_records` (default **64**) after work appears. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
 
-Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; `submit` returns after scheduling the write-set append on a background thread, and `confirm` joins Qa. Quorum `append_entry` contacts the write set in parallel. One-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
+Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; `submit` returns after scheduling the write-set append on a background thread, and `confirm` joins Qa. Quorum `append_entry`, ensemble `createLedger`, recovery fence / `readLastConfirmed` / probe contact bookies **in parallel**. One-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
 
-Bookie hot path keeps open `entries.bin` / `index.bin` FDs and forces with `fdatasync` (`sync_data`); journal segment GC runs on a background thread off the mutate ack path.
+Bookie hot path shards in-memory ledger state and caches open `entries.bin` / `index.bin` FDs (also used for seek reads); forces use `fdatasync` (`sync_data`). Journal segment GC runs on a background thread off the mutate ack path. `openledgerd` runs durable RPCs on a dedicated WorkPool; memory-only RPCs finish on the reactor.
 
 `entries.bin` starts with `OLE2`, then appends in order `entryId u64 | lac i64 | len u32 | payload`. The same `entryId` may appear multiple times (e.g. lac-only updates); on load, later writes override earlier ones. A tear at the end is truncated. It is not a second WAL: durable authority for the uncheckpointed suffix remains the journal; `entries.bin` is checkpointed local entry storage and must be written sequentially.
 
 `index.bin` starts with `OLI1`, then fixed 24-byte little-endian records `entryId u64 | offset u64 | lac i64`, where `offset` is the byte offset of the matching OLE2 record in `entries.bin`. Same `entryId` may appear more than once; **last record wins** on load. If the index is missing or corrupt, open scans `entries.bin` and rebuilds it. **LocalBookie** keeps offset (+ lac) in memory after a durable add and reads by seek; it does not retain every payload in RAM. **MemoryBookie** keeps full payloads and does not use the index.
+
+**Deferred — shared EntryLogger:** a BookKeeper-style shared entry log (many ledgers in one append stream) is **out of scope for now**. The working assumption is that a bookie does **not** keep a huge number of *concurrently active* ledgers; per-ledger `entries.bin` / `index.bin` plus FD cache is enough. Revisit only if production metrics show FD pressure, fragmented sequential write bandwidth, or thousands of hot ledgers per bookie. Any redesign must redo disk layout, checkpoint/replay, and GC together — not a hot-path tweak.
 
 ## 6. Client
 
@@ -204,15 +206,15 @@ After the writer stops writing, CAS metadata to `CLOSED(lastEntryId = writer LAC
 already CLOSED → return the existing lastEntryId
 
 CAS OPEN → IN_RECOVERY
-send fenceLedger to every bookie that appears in any fragment
+send fenceLedger in parallel to every bookie that appears in any fragment
 every fragment must satisfy fence coverage; otherwise stay in IN_RECOVERY
 
-read readLastConfirmed from the last fragment's ensemble
+read readLastConfirmed in parallel from the last fragment's ensemble
   NotFound is treated as LAC = -1, counting as one valid response
   if valid responses >= Qa, take the maximum among them as maxLac
 
 from entryId = maxLac + 1 forward (**fenced recovery read**, BK #2614 / RecoveryReadsFence):
-  for each reachable bookie in the write set: fenceLedger first, then readEntry
+  probe the write set in parallel: each reachable bookie fenceLedger then readEntry
   if one complete entry exists → recoveryAdd to the write set; if successes >= Qa, last = that id, continue
   if the entire write set explicitly answers "missing" → stop (those replicas are already fenced, so an old writer cannot flip "missing" into a successful add)
   if some bookie does not respond and no copy of the entry exists → NotEnoughBookies, do not CLOSED
@@ -276,9 +278,9 @@ M0 allows callers to use `E = Qw = Qa = 1`; the API and metadata still carry E/Q
 
 Upper layers (e.g. open-message `LedgerIndex`) may fail after `Create` succeeds, leaving a ledger in OL Metadata that is **never referenced**. Orphan GC lives **in open-ledger** (not the broker):
 
-1. **Primary path:** Client `MarkOrphan(ledgerId)` → `orphanMarked=true` → after grace, Fence/Close/Delete.  
-2. **Reconciliation path:** age via `createdAtMs`; delete only against a **complete** upper-layer reference snapshot (no sampling) or after MarkOrphan.  
+1. **Primary path:** [`mark_orphan`] → `orphanMarked=true` → after grace ([`DEFAULT_ORPHAN_GRACE_MS`], 1h) [`reap_orphans`] fences ensembles, closes meta, deletes bookie dirs, drops meta.  
+2. **Reconciliation path:** [`reap_orphans`] with a **complete** upper-layer reference `HashSet` (no sampling): aged ledgers absent from the snapshot may be reaped without a prior mark.  
 3. **Default:** do **not** reclaim orphans back into an Index; upper layer Creates a new ledger.  
 4. Never delete a ledger still listed in a same-generation full Index export.
 
-Detail: `open-message/docs/design/22-orphan-gc.md`.
+API: `open_ledger::{mark_orphan, reap_orphans}`. Detail: `open-message/docs/design/22-orphan-gc.md`.

@@ -1,8 +1,9 @@
 //! openledgerd — local Bookie process for open-ledger.
 //!
 //! Serves Bookie gRPC with a **Callback / async reaction** model (tonic):
-//! receive schedules `spawn_blocking` journal work; the reaction future finishes
-//! the RPC — equivalent discipline to OpenKV's CallbackService + WorkPool.
+//! receive schedules durable work onto a dedicated WorkPool; memory-only RPCs
+//! finish inline; the reaction future finishes the RPC — equivalent discipline
+//! to OpenKV's CallbackService + WorkPool.
 //!
 //! Also serves HTTP admin / metrics on `--http` (`/`, `/metrics`, `/ready`, `/live`).
 //!
@@ -23,10 +24,12 @@ mod grpc;
 mod http;
 mod logging;
 mod metrics;
+mod work_pool;
 
 use grpc::pb::bookie_server::BookieServer;
 use grpc::BookieService;
 use metrics::Metrics;
+use work_pool::WorkPool;
 
 /// CLI flags for openledgerd (data dir, identity, listen, shutdown, smoke).
 #[derive(Debug, Parser)]
@@ -81,6 +84,10 @@ struct Args {
     /// Does not open the journal.
     #[arg(long, default_value_t = false)]
     ready: bool,
+
+    /// Dedicated bookie work-pool threads for journal / disk RPCs (`0` = auto).
+    #[arg(long, default_value_t = 0)]
+    work_pool_size: usize,
 }
 
 #[tokio::main]
@@ -159,10 +166,13 @@ async fn main() -> open_ledger::Result<()> {
     });
 
     let grace = Duration::from_secs(args.shutdown_grace_secs);
+    let pool_size = WorkPool::resolve_size(args.work_pool_size);
+    let pool = WorkPool::new(pool_size);
 
     info!(
         %args.listen,
-        model = "callback/async-reaction+spawn_blocking",
+        model = "callback/async-reaction+work-pool",
+        work_pool_size = pool_size,
         shutdown_grace_secs = args.shutdown_grace_secs,
         "serving bookie gRPC"
     );
@@ -171,6 +181,7 @@ async fn main() -> open_ledger::Result<()> {
         .add_service(BookieServer::new(BookieService::new(
             Arc::clone(&bookie),
             Arc::clone(&metrics),
+            Arc::clone(&pool),
         )))
         .serve_with_shutdown(args.listen, async move {
             wait_shutdown_signal().await;

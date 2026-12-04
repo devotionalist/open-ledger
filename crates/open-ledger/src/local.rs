@@ -27,7 +27,7 @@
 //! RAM; [`Self::read_entry`] seeks via `index.bin` / stored offset.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use disk::LedgerFdCache;
+
+/// Soft cache of recent add payloads for idempotent conflict checks (avoids hydrate).
+const RECENT_PAYLOAD_CAP: usize = 256;
 
 /// Disk checkpoint is rewritten after this many durable journal bytes (or on flush).
 const CKPT_WRITE_BYTES: u64 = 1024 * 1024;
@@ -913,7 +916,8 @@ pub struct AdminSnapshot {
 pub struct LocalBookie {
     root: PathBuf,
     bookie_id: BookieId,
-    state: Mutex<BookieState>,
+    /// Sharded per-ledger map locks (no global state mutex).
+    state: BookieState,
     journal: GroupJournal,
     entries: GroupEntries,
     /// Cached ledger entries/index FDs for append + force.
@@ -924,6 +928,8 @@ pub struct LocalBookie {
     ckpt: Mutex<CheckpointState>,
     ckpt_cv: Condvar,
     hydrate_total: AtomicU64,
+    /// Recent payloads after durable add (idempotent retry without disk hydrate).
+    recent_payloads: Mutex<VecDeque<(LedgerId, EntryId, bytes::Bytes)>>,
 }
 
 impl LocalBookie {
@@ -966,7 +972,7 @@ impl LocalBookie {
         let segs = list_journal_segments(&jdir)?;
         let active_start = segs.last().map(|(s, _)| *s).unwrap_or(0);
 
-        let mut state = disk::load_ledgers(&root)?;
+        let state = disk::load_ledgers(&root)?;
         let mut checkpoint = disk::read_checkpoint(&root)?;
         // GC may leave the first segment starting above 0; checkpoint past tip is corrupt.
         if tip == 0 && checkpoint != 0 {
@@ -986,10 +992,9 @@ impl LocalBookie {
             replayed = true;
         }
         if replayed {
-            // Disk load is offset-only; hydrate so one-shot rebuild can rewrite entries.bin.
-            Self::hydrate_all_payloads(&root, &mut state)?;
+            // Stream rebuild: copy OLE2 bytes for offset-only slots (no full hydrate).
             disk::rebuild_ledgers(&root, &state)?;
-            disk::reload_index_slots(&root, &mut state)?;
+            disk::reload_index_slots(&root, &state)?;
             disk::write_checkpoint(&root, tip)?;
         }
 
@@ -999,7 +1004,7 @@ impl LocalBookie {
         Ok(Self {
             root,
             bookie_id,
-            state: Mutex::new(state),
+            state,
             journal,
             entries,
             fds,
@@ -1011,6 +1016,7 @@ impl LocalBookie {
             }),
             ckpt_cv: Condvar::new(),
             hydrate_total: AtomicU64::new(0),
+            recent_payloads: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -1026,31 +1032,31 @@ impl LocalBookie {
 
     /// Snapshot for HTTP admin / Prometheus gauges.
     pub fn admin_snapshot(&self, max_ledgers: usize) -> AdminSnapshot {
-        let state = self.state.lock().expect("state");
-        let ledger_count = state.iter().count();
-        let fenced_count = state.iter().filter(|(_, l)| l.fenced).count();
+        let mut fenced_count = 0usize;
         let mut ledgers = Vec::new();
-        if max_ledgers > 0 {
-            for (id, led) in state.iter().take(max_ledgers) {
+        self.state.for_each(|id, led| {
+            if led.fenced {
+                fenced_count += 1;
+            }
+            if max_ledgers > 0 && ledgers.len() < max_ledgers {
                 let (last_entry_id, piggy) = match led.entries.iter().next_back() {
                     Some((eid, slot)) => (*eid as i64, slot.lac),
                     None => (-1, -1),
                 };
-                let lac = led.explicit_lac.max(piggy);
                 ledgers.push(LedgerSummary {
-                    ledger_id: *id,
+                    ledger_id: id,
                     fenced: led.fenced,
                     entry_count: led.entries.len(),
                     last_entry_id,
-                    lac,
+                    lac: led.explicit_lac.max(piggy),
                 });
             }
-        }
+        });
         let ckpt = self.ckpt.lock().expect("ckpt");
         AdminSnapshot {
             bookie_id: self.bookie_id.clone(),
             journal_len: self.journal.written_off(),
-            ledger_count,
+            ledger_count: self.state.ledger_count(),
             fenced_count,
             ledgers,
             journal_force_total: self.journal.force_total(),
@@ -1065,20 +1071,17 @@ impl LocalBookie {
 
     /// Whether the ledger is fenced on this bookie.
     pub fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
-        self.state.lock().expect("state").is_fenced(ledger_id)
+        self.state.is_fenced(ledger_id)
     }
 
     /// Highest stored entry id, or `-1`.
     pub fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
-        self.state.lock().expect("state").last_entry_id(ledger_id)
+        self.state.last_entry_id(ledger_id)
     }
 
     /// `max(explicit LAC, piggyback LAC of highest entry)`, or `-1`.
     pub fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
-        self.state
-            .lock()
-            .expect("state")
-            .read_last_confirmed(ledger_id)
+        self.state.read_last_confirmed(ledger_id)
     }
 
     /// Best-effort journal + entries force + checkpoint file catch-up before exit.
@@ -1170,19 +1173,20 @@ impl LocalBookie {
 
     /// Read one entry (seek via index offset when payload is not in RAM).
     pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
-        let disk_offset = {
-            let state = self.state.lock().expect("state");
-            let led = state.get(ledger_id).ok_or(Error::NotFound(ledger_id))?;
+        let fetch = self.state.with_ledger(ledger_id, |led| -> Result<_> {
             let slot = led.entries.get(&entry_id).ok_or(Error::NoSuchEntry {
                 ledger_id,
                 entry_id,
             })?;
-            if let Some(entry) = slot.to_entry(ledger_id, entry_id) {
-                return Ok(entry);
+            match slot.to_entry(ledger_id, entry_id) {
+                Some(entry) => Ok(EntryFetch::Cached(entry)),
+                None => Ok(EntryFetch::Seek(slot.require_offset(ledger_id, entry_id)?)),
             }
-            slot.require_offset(ledger_id, entry_id)?
-        };
-        disk::read_entry_at(&self.root, ledger_id, disk_offset)
+        })??;
+        match fetch {
+            EntryFetch::Cached(entry) => Ok(entry),
+            EntryFetch::Seek(off) => self.fds.read_entry_at(&self.root, ledger_id, off),
+        }
     }
 
     /// Entries with `entry_id >= from`, gaps skipped, at most `max`.
@@ -1192,26 +1196,21 @@ impl LocalBookie {
         from_entry_id: EntryId,
         max: usize,
     ) -> Result<Vec<Entry>> {
-        // Collect under the lock; seek outside so disk I/O does not hold state.
-        let fetches: Vec<(EntryId, EntryFetch)> = {
-            let state = self.state.lock().expect("state");
-            let led = state.get(ledger_id).ok_or(Error::NotFound(ledger_id))?;
-            led.entries
-                .range(from_entry_id..)
-                .take(max)
-                .map(|(id, slot)| {
-                    if let Some(entry) = slot.to_entry(ledger_id, *id) {
-                        Ok((*id, EntryFetch::Cached(entry)))
-                    } else {
-                        Ok((
+        // Collect under the shard lock; seek outside so disk I/O does not hold it.
+        let fetches: Vec<(EntryId, EntryFetch)> =
+            self.state.with_ledger(ledger_id, |led| -> Result<_> {
+                led.entries
+                    .range(from_entry_id..)
+                    .take(max)
+                    .map(|(id, slot)| match slot.to_entry(ledger_id, *id) {
+                        Some(entry) => Ok((*id, EntryFetch::Cached(entry))),
+                        None => Ok((
                             *id,
                             EntryFetch::Seek(slot.require_offset(ledger_id, *id)?),
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        // Seek in file-offset order, then restore entry-id order for the response.
+                        )),
+                    })
+                    .collect()
+            })??;
         let mut seeks: Vec<(EntryId, u64)> = fetches
             .iter()
             .filter_map(|(id, f)| match f {
@@ -1220,17 +1219,15 @@ impl LocalBookie {
             })
             .collect();
         seeks.sort_by_key(|(_, off)| *off);
-        let mut from_disk: HashMap<EntryId, Entry> = HashMap::new();
+        let mut from_disk = HashMap::with_capacity(seeks.len());
         for (id, offset) in seeks {
-            from_disk.insert(id, disk::read_entry_at(&self.root, ledger_id, offset)?);
+            from_disk.insert(id, self.fds.read_entry_at(&self.root, ledger_id, offset)?);
         }
         let mut out = Vec::with_capacity(fetches.len());
         for (id, fetch) in fetches {
             match fetch {
                 EntryFetch::Cached(entry) => out.push(entry),
-                EntryFetch::Seek(_) => {
-                    out.push(from_disk.remove(&id).expect("seek result"));
-                }
+                EntryFetch::Seek(_) => out.push(from_disk.remove(&id).expect("seek result")),
             }
         }
         Ok(out)
@@ -1238,23 +1235,20 @@ impl LocalBookie {
 
     /// Entry ids stored here, ascending.
     pub fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
-        self.state.lock().expect("state").list_entries(ledger_id)
+        self.state.list_entries(ledger_id)
     }
 
     fn mutate(&self, rec: Rec) -> Result<()> {
+        if let Rec::Add {
+            ledger_id,
+            entry_id,
+            ..
+        } = &rec
         {
-            let mut state = self.state.lock().expect("state");
-            if let Rec::Add {
-                ledger_id,
-                entry_id,
-                ..
-            } = &rec
-            {
-                self.hydrate_tracked(&mut state, *ledger_id, *entry_id)?;
-            }
-            if !state.prepare(&rec)? {
-                return Ok(());
-            }
+            self.hydrate_for_prepare(*ledger_id, *entry_id)?;
+        }
+        if !self.state.prepare(&rec)? {
+            return Ok(());
         }
 
         let (end_off, start_off) = ENCODE_BUF.with(|buf| {
@@ -1280,6 +1274,8 @@ impl LocalBookie {
 
         // Phase 3: global ordered checkpoint; coalesce disk writes.
         // Always advance `next_off` so a force failure cannot stall later waiters.
+        // `notify_all`: Condvar wakes an arbitrary waiter; only the one whose
+        // `start_off == next_off` proceeds (others re-wait).
         {
             let mut ckpt = wait_ckpt_turn(&self.ckpt, &self.ckpt_cv, start_off);
             ckpt.next_off = end_off;
@@ -1310,19 +1306,16 @@ impl LocalBookie {
 
     /// Apply `rec` to memory then write ledger disk (no entries `sync_all`).
     fn apply_and_persist(&self, rec: &Rec) -> Result<Option<PathBuf>> {
+        if let Rec::Add {
+            ledger_id,
+            entry_id,
+            ..
+        } = rec
         {
-            let mut state = self.state.lock().expect("state");
-            if let Rec::Add {
-                ledger_id,
-                entry_id,
-                ..
-            } = rec
-            {
-                // Re-hydrate if a prior force cleared the payload between prepare and apply.
-                self.hydrate_tracked(&mut state, *ledger_id, *entry_id)?;
-            }
-            state.apply(rec.clone())?;
+            // Re-hydrate if a prior force cleared the payload between prepare and apply.
+            self.hydrate_for_prepare(*ledger_id, *entry_id)?;
         }
+        self.state.apply(rec.clone())?;
         self.persist_write(rec)
     }
 
@@ -1332,35 +1325,26 @@ impl LocalBookie {
             Rec::Create { ledger_id, .. }
             | Rec::Fence { ledger_id, .. }
             | Rec::ExplicitLac { ledger_id, .. } => {
-                let state = self.state.lock().expect("state");
-                let led = state
-                    .get(*ledger_id)
+                let led = self
+                    .state
+                    .get_cloned(*ledger_id)
                     .ok_or(Error::NotFound(*ledger_id))?;
-                disk::persist_meta(&self.root, *ledger_id, led)?;
+                disk::persist_meta(&self.root, *ledger_id, &led)?;
                 Ok(None)
             }
             Rec::Add {
                 ledger_id,
                 entry_id,
+                payload,
+                lac,
                 ..
             } => {
-                let entry = {
-                    let state = self.state.lock().expect("state");
-                    let slot = state
-                        .get(*ledger_id)
-                        .and_then(|l| l.entries.get(entry_id))
-                        .ok_or(Error::NotFound(*ledger_id))?;
-                    slot.to_entry(*ledger_id, *entry_id).ok_or_else(|| {
-                        Error::InvalidArgument("add persist requires in-memory payload".into())
-                    })?
-                };
+                // Rec already carries the durable payload applied to memory.
+                let entry = Entry::new(*ledger_id, *entry_id, *lac, payload.clone());
                 let paths = self.fds.append_entry(&self.root, *ledger_id, &entry)?;
-                self.state.lock().expect("state").set_entry_disk_loc(
-                    *ledger_id,
-                    *entry_id,
-                    paths.offset,
-                    entry.lac,
-                )?;
+                self.remember_payload(*ledger_id, *entry_id, payload.clone());
+                self.state
+                    .set_entry_disk_loc(*ledger_id, *entry_id, paths.offset, *lac)?;
                 Ok(Some(paths.entries))
             }
             Rec::Delete { ledger_id } => {
@@ -1371,62 +1355,44 @@ impl LocalBookie {
         }
     }
 
-    /// Hydrate and bump [`Self::hydrate_total`] when a disk read occurred.
-    fn hydrate_tracked(
-        &self,
-        state: &mut BookieState,
-        ledger_id: LedgerId,
-        entry_id: EntryId,
-    ) -> Result<()> {
-        if Self::hydrate_entry(&self.root, state, ledger_id, entry_id)? {
-            self.hydrate_total.fetch_add(1, Ordering::Relaxed);
+    /// Ensure conflict-check payload is in RAM; disk I/O runs outside the shard lock.
+    fn hydrate_for_prepare(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<()> {
+        if let Some(p) = self.recall_payload(ledger_id, entry_id) {
+            let _ = self.state.install_payload(ledger_id, entry_id, p);
         }
+        let Some(offset) = self.state.hydrate_offset(ledger_id, entry_id)? else {
+            return Ok(());
+        };
+        let entry = self.fds.read_entry_at(&self.root, ledger_id, offset)?;
+        self.state
+            .install_payload(ledger_id, entry_id, entry.payload)?;
+        self.hydrate_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Load payload from `entries.bin` when the slot is index-only (conflict check).
-    ///
-    /// Returns `true` when a disk read was performed.
-    fn hydrate_entry(
-        root: &Path,
-        state: &mut BookieState,
-        ledger_id: LedgerId,
-        entry_id: EntryId,
-    ) -> Result<bool> {
-        let Some(led) = state.get_mut(ledger_id) else {
-            return Ok(false);
-        };
-        let Some(slot) = led.entries.get_mut(&entry_id) else {
-            return Ok(false);
-        };
-        if slot.payload.is_some() {
-            return Ok(false);
+    fn remember_payload(&self, ledger_id: LedgerId, entry_id: EntryId, payload: bytes::Bytes) {
+        let mut g = self.recent_payloads.lock().expect("recent payloads");
+        if let Some(pos) = g.iter().position(|(l, e, _)| *l == ledger_id && *e == entry_id) {
+            g.remove(pos);
         }
-        let offset = slot.require_offset(ledger_id, entry_id)?;
-        let entry = disk::read_entry_at(root, ledger_id, offset)?;
-        slot.payload = Some(entry.payload);
-        Ok(true)
+        g.push_back((ledger_id, entry_id, payload));
+        while g.len() > RECENT_PAYLOAD_CAP {
+            g.pop_front();
+        }
     }
 
-    /// Fill payloads for every offset-only slot (open / replay rebuild only).
-    fn hydrate_all_payloads(root: &Path, state: &mut BookieState) -> Result<()> {
-        let jobs: Vec<(LedgerId, EntryId)> = state
+    fn recall_payload(&self, ledger_id: LedgerId, entry_id: EntryId) -> Option<bytes::Bytes> {
+        self.recent_payloads
+            .lock()
+            .expect("recent payloads")
             .iter()
-            .flat_map(|(id, led)| led.entries.keys().map(|eid| (*id, *eid)))
-            .collect();
-        for (ledger_id, entry_id) in jobs {
-            let _ = Self::hydrate_entry(root, state, ledger_id, entry_id)?;
-        }
-        Ok(())
+            .rev()
+            .find(|(l, e, _)| *l == ledger_id && *e == entry_id)
+            .map(|(_, _, p)| p.clone())
     }
 
     fn master_key_for(&self, ledger_id: LedgerId) -> Result<Vec<u8>> {
-        let state = self.state.lock().expect("state");
-        Ok(state
-            .get(ledger_id)
-            .ok_or(Error::NotFound(ledger_id))?
-            .master_key
-            .clone())
+        self.state.master_key(ledger_id)
     }
 
     #[cfg(test)]

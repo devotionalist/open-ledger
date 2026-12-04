@@ -4,8 +4,9 @@
 //! C++ `ServerUnaryReactor`):
 //!
 //! 1. **Receive thread** (tonic poll / reactor): parse request, schedule work, return a future.
-//! 2. **Work pool** (`spawn_blocking`): Journal fsync / ledger I/O — never block the reactor on disk.
-//! 3. **Finish**: the future completes → tonic sends the response (no sync wait on the receive path).
+//! 2. **Work pool** (dedicated threads): Journal fsync / ledger I/O — never block the reactor on disk.
+//! 3. **Cheap path**: memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, …) run inline on the reactor.
+//! 4. **Finish**: the future completes → tonic sends the response (no sync wait on the receive path).
 //!
 //! Hot path must not call blocking gRPC stubs or sleep on the receive thread.
 
@@ -19,6 +20,7 @@ use prost_types::Any;
 use tonic::{Request, Response, Status};
 
 use crate::metrics::Metrics;
+use crate::work_pool::WorkPool;
 
 /// Wire shape of `google.rpc.Status` (grpc-status-details-bin).
 #[derive(Clone, PartialEq, Message)]
@@ -44,12 +46,52 @@ use pb::*;
 pub struct BookieService {
     bookie: Arc<LocalBookie>,
     metrics: Arc<Metrics>,
+    pool: Arc<WorkPool>,
 }
 
 impl BookieService {
-    /// Serve RPCs; journal work is offloaded via `spawn_blocking`.
-    pub fn new(bookie: Arc<LocalBookie>, metrics: Arc<Metrics>) -> Self {
-        Self { bookie, metrics }
+    /// Serve RPCs; durable work is offloaded to a dedicated [`WorkPool`].
+    pub fn new(bookie: Arc<LocalBookie>, metrics: Arc<Metrics>, pool: Arc<WorkPool>) -> Self {
+        Self {
+            bookie,
+            metrics,
+            pool,
+        }
+    }
+
+    /// Offload durable bookie work onto the dedicated pool; reaction only awaits the join.
+    #[allow(clippy::result_large_err)]
+    async fn react<T, F>(
+        &self,
+        method: &'static str,
+        bytes: Option<(u64, &'static str)>,
+        f: F,
+    ) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnOnce(&LocalBookie) -> open_ledger::Result<T> + Send + 'static,
+    {
+        let started = Instant::now();
+        let bookie = Arc::clone(&self.bookie);
+        let result = self
+            .pool
+            .run(move || f(&bookie))
+            .await
+            .map_err(|e| Status::internal(format!("work pool join: {e}")))?;
+        observe(&self.metrics, method, bytes, started, &result);
+        result.map_err(map_err)
+    }
+
+    /// Memory-only RPCs: run inline on the reactor (no disk / journal).
+    #[allow(clippy::result_large_err)]
+    fn react_cheap<T, F>(&self, method: &'static str, f: F) -> Result<T, Status>
+    where
+        F: FnOnce(&LocalBookie) -> open_ledger::Result<T>,
+    {
+        let started = Instant::now();
+        let result = f(&self.bookie);
+        observe(&self.metrics, method, None, started, &result);
+        result.map_err(map_err)
     }
 }
 
@@ -193,24 +235,13 @@ fn require_key(key: &[u8]) -> Result<(), Status> {
     }
 }
 
-/// Offload synchronous bookie work; reaction thread only awaits the join.
-#[allow(clippy::result_large_err)] // tonic::Status is large; matching gRPC handlers.
-async fn react<T, F>(
-    bookie: &Arc<LocalBookie>,
-    metrics: &Arc<Metrics>,
+fn observe<T>(
+    metrics: &Metrics,
     method: &'static str,
     bytes: Option<(u64, &'static str)>,
-    f: F,
-) -> Result<T, Status>
-where
-    T: Send + 'static,
-    F: FnOnce(&LocalBookie) -> open_ledger::Result<T> + Send + 'static,
-{
-    let started = Instant::now();
-    let bookie = Arc::clone(bookie);
-    let result = tokio::task::spawn_blocking(move || f(&bookie))
-        .await
-        .map_err(|e| Status::internal(format!("work pool join: {e}")))?;
+    started: Instant,
+    result: &open_ledger::Result<T>,
+) {
     metrics.observe_rpc(
         method,
         result.is_ok(),
@@ -218,7 +249,6 @@ where
         bytes,
         started,
     );
-    result.map_err(map_err)
 }
 
 fn error_kind(err: &Error) -> &'static str {
@@ -248,7 +278,7 @@ impl BookieRpc for BookieService {
     ) -> Result<Response<CreateLedgerResponse>, Status> {
         let r = req.into_inner();
         require_key(&r.master_key)?;
-        react(&self.bookie, &self.metrics, "CreateLedger", None, move |b| {
+        self.react("CreateLedger", None, move |b| {
             b.create_ledger(r.ledger_id, &r.master_key)
         })
         .await?;
@@ -262,21 +292,15 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         require_key(&r.master_key)?;
         let nbytes = r.payload.len() as u64;
-        react(
-            &self.bookie,
-            &self.metrics,
-            "AddEntry",
-            Some((nbytes, "in")),
-            move |b| {
-                b.add_entry(
-                    r.ledger_id,
-                    r.entry_id,
-                    r.lac,
-                    Bytes::from(r.payload),
-                    &r.master_key,
-                )
-            },
-        )
+        self.react("AddEntry", Some((nbytes, "in")), move |b| {
+            b.add_entry(
+                r.ledger_id,
+                r.entry_id,
+                r.lac,
+                Bytes::from(r.payload),
+                &r.master_key,
+            )
+        })
         .await?;
         Ok(Response::new(AddEntryResponse {}))
     }
@@ -288,21 +312,15 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         require_key(&r.master_key)?;
         let nbytes = r.payload.len() as u64;
-        react(
-            &self.bookie,
-            &self.metrics,
-            "RecoveryAddEntry",
-            Some((nbytes, "in")),
-            move |b| {
-                b.recovery_add_entry(
-                    r.ledger_id,
-                    r.entry_id,
-                    r.lac,
-                    Bytes::from(r.payload),
-                    &r.master_key,
-                )
-            },
-        )
+        self.react("RecoveryAddEntry", Some((nbytes, "in")), move |b| {
+            b.recovery_add_entry(
+                r.ledger_id,
+                r.entry_id,
+                r.lac,
+                Bytes::from(r.payload),
+                &r.master_key,
+            )
+        })
         .await?;
         Ok(Response::new(RecoveryAddEntryResponse {}))
     }
@@ -312,14 +330,11 @@ impl BookieRpc for BookieService {
         req: Request<ReadEntryRequest>,
     ) -> Result<Response<ReadEntryResponse>, Status> {
         let r = req.into_inner();
-        let entry = react(
-            &self.bookie,
-            &self.metrics,
-            "ReadEntry",
-            None,
-            move |b| b.read_entry(r.ledger_id, r.entry_id),
-        )
-        .await?;
+        let entry = self
+            .react("ReadEntry", None, move |b| {
+                b.read_entry(r.ledger_id, r.entry_id)
+            })
+            .await?;
         self.metrics
             .observe_bytes("ReadEntry", "out", entry.payload.len() as u64);
         Ok(Response::new(ReadEntryResponse {
@@ -333,14 +348,11 @@ impl BookieRpc for BookieService {
     ) -> Result<Response<ReadEntriesResponse>, Status> {
         let r = req.into_inner();
         let max = r.max as usize;
-        let entries = react(
-            &self.bookie,
-            &self.metrics,
-            "ReadEntries",
-            None,
-            move |b| b.read_entries(r.ledger_id, r.from_entry_id, max),
-        )
-        .await?;
+        let entries = self
+            .react("ReadEntries", None, move |b| {
+                b.read_entries(r.ledger_id, r.from_entry_id, max)
+            })
+            .await?;
         let nbytes: u64 = entries.iter().map(|e| e.payload.len() as u64).sum();
         self.metrics.observe_bytes("ReadEntries", "out", nbytes);
         Ok(Response::new(ReadEntriesResponse {
@@ -353,14 +365,7 @@ impl BookieRpc for BookieService {
         req: Request<ListEntriesRequest>,
     ) -> Result<Response<ListEntriesResponse>, Status> {
         let r = req.into_inner();
-        let entry_ids = react(
-            &self.bookie,
-            &self.metrics,
-            "ListEntries",
-            None,
-            move |b| b.list_entries(r.ledger_id),
-        )
-        .await?;
+        let entry_ids = self.react_cheap("ListEntries", |b| b.list_entries(r.ledger_id))?;
         Ok(Response::new(ListEntriesResponse { entry_ids }))
     }
 
@@ -370,7 +375,7 @@ impl BookieRpc for BookieService {
     ) -> Result<Response<FenceLedgerResponse>, Status> {
         let r = req.into_inner();
         require_key(&r.master_key)?;
-        react(&self.bookie, &self.metrics, "FenceLedger", None, move |b| {
+        self.react("FenceLedger", None, move |b| {
             b.fence_ledger(r.ledger_id, &r.master_key)
         })
         .await?;
@@ -383,13 +388,9 @@ impl BookieRpc for BookieService {
     ) -> Result<Response<SetExplicitLacResponse>, Status> {
         let r = req.into_inner();
         require_key(&r.master_key)?;
-        react(
-            &self.bookie,
-            &self.metrics,
-            "SetExplicitLac",
-            None,
-            move |b| b.set_explicit_lac(r.ledger_id, r.lac, &r.master_key),
-        )
+        self.react("SetExplicitLac", None, move |b| {
+            b.set_explicit_lac(r.ledger_id, r.lac, &r.master_key)
+        })
         .await?;
         Ok(Response::new(SetExplicitLacResponse {}))
     }
@@ -399,14 +400,9 @@ impl BookieRpc for BookieService {
         req: Request<ReadLastConfirmedRequest>,
     ) -> Result<Response<ReadLastConfirmedResponse>, Status> {
         let r = req.into_inner();
-        let lac = react(
-            &self.bookie,
-            &self.metrics,
-            "ReadLastConfirmed",
-            None,
-            move |b| b.read_last_confirmed(r.ledger_id),
-        )
-        .await?;
+        let lac = self.react_cheap("ReadLastConfirmed", |b| {
+            b.read_last_confirmed(r.ledger_id)
+        })?;
         Ok(Response::new(ReadLastConfirmedResponse { lac }))
     }
 
@@ -415,14 +411,7 @@ impl BookieRpc for BookieService {
         req: Request<LastEntryIdRequest>,
     ) -> Result<Response<LastEntryIdResponse>, Status> {
         let r = req.into_inner();
-        let entry_id = react(
-            &self.bookie,
-            &self.metrics,
-            "LastEntryId",
-            None,
-            move |b| b.last_entry_id(r.ledger_id),
-        )
-        .await?;
+        let entry_id = self.react_cheap("LastEntryId", |b| b.last_entry_id(r.ledger_id))?;
         Ok(Response::new(LastEntryIdResponse { entry_id }))
     }
 
@@ -431,14 +420,7 @@ impl BookieRpc for BookieService {
         req: Request<IsFencedRequest>,
     ) -> Result<Response<IsFencedResponse>, Status> {
         let r = req.into_inner();
-        let fenced = react(
-            &self.bookie,
-            &self.metrics,
-            "IsFenced",
-            None,
-            move |b| b.is_fenced(r.ledger_id),
-        )
-        .await?;
+        let fenced = self.react_cheap("IsFenced", |b| b.is_fenced(r.ledger_id))?;
         Ok(Response::new(IsFencedResponse { fenced }))
     }
 
@@ -447,14 +429,8 @@ impl BookieRpc for BookieService {
         req: Request<DeleteLedgerRequest>,
     ) -> Result<Response<DeleteLedgerResponse>, Status> {
         let r = req.into_inner();
-        react(
-            &self.bookie,
-            &self.metrics,
-            "DeleteLedger",
-            None,
-            move |b| b.delete_ledger(r.ledger_id),
-        )
-        .await?;
+        self.react("DeleteLedger", None, move |b| b.delete_ledger(r.ledger_id))
+            .await?;
         Ok(Response::new(DeleteLedgerResponse {}))
     }
 }

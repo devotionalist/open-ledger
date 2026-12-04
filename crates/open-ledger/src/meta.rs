@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,8 @@ pub struct LedgerMeta {
 
 impl LedgerMeta {
     /// Open ledger with a single fragment covering entry 0 onward.
+    ///
+    /// Sets [`Self::created_at_ms`] to wall-clock now for orphan GC aging.
     pub fn new_open(
         ledger_id: LedgerId,
         quorum: Quorum,
@@ -69,10 +72,23 @@ impl LedgerMeta {
             master_key,
             meta_version: 0,
             offload_location: None,
-            created_at_ms: None,
+            created_at_ms: Some(unix_now_ms()),
             orphan_marked: None,
         })
     }
+
+    /// Whether orphan GC has marked this ledger for reclamation.
+    pub fn is_orphan_marked(&self) -> bool {
+        self.orphan_marked == Some(true)
+    }
+}
+
+/// Unix epoch millis (0 if the clock is before the epoch).
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Require `ensemble.len() == E` with unique, non-empty bookie ids.
@@ -99,16 +115,35 @@ pub trait LedgerMetaStore: Send + Sync {
     fn get(&self, ledger_id: LedgerId) -> Result<LedgerMeta>;
 
     /// Insert a new ledger. Fails if the id exists.
+    ///
+    /// Implementations should advance the ledger-id sequence to at least `meta.ledger_id`
+    /// so later [`Self::allocate_ledger_id`] cannot collide.
     fn create(&self, meta: LedgerMeta) -> Result<LedgerMeta>;
 
     /// Replace the record when `expected_version` is current. Stores `expected_version + 1`.
     fn compare_and_swap(&self, expected_version: u64, meta: LedgerMeta) -> Result<LedgerMeta>;
+
+    /// Allocate a unique monotonic ledger id (OL Metadata sequence).
+    fn allocate_ledger_id(&self) -> Result<LedgerId>;
+
+    /// List all ledger ids present in metadata (orphan GC / admin).
+    fn list_ledger_ids(&self) -> Result<Vec<LedgerId>>;
+
+    /// Remove ledger metadata after bookie deletes (orphan GC).
+    fn delete(&self, ledger_id: LedgerId) -> Result<()>;
 }
 
 /// Process-local metadata. Tests and single-process recovery use this.
 #[derive(Debug, Default)]
 pub struct MemoryMetaStore {
-    inner: Mutex<BTreeMap<LedgerId, LedgerMeta>>,
+    inner: Mutex<MemoryMetaInner>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryMetaInner {
+    ledgers: BTreeMap<LedgerId, LedgerMeta>,
+    /// Last allocated / observed ledger id (next allocate returns `seq + 1`).
+    seq: u64,
 }
 
 impl MemoryMetaStore {
@@ -123,6 +158,7 @@ impl LedgerMetaStore for MemoryMetaStore {
         self.inner
             .lock()
             .expect("meta")
+            .ledgers
             .get(&ledger_id)
             .cloned()
             .ok_or(Error::NotFound(ledger_id))
@@ -130,24 +166,70 @@ impl LedgerMetaStore for MemoryMetaStore {
 
     fn create(&self, mut meta: LedgerMeta) -> Result<LedgerMeta> {
         let mut g = self.inner.lock().expect("meta");
-        if g.contains_key(&meta.ledger_id) {
+        if g.ledgers.contains_key(&meta.ledger_id) {
             return Err(Error::AlreadyExists(meta.ledger_id));
         }
+        if meta.created_at_ms.is_none() {
+            meta.created_at_ms = Some(unix_now_ms());
+        }
         meta.meta_version = 1;
-        g.insert(meta.ledger_id, meta.clone());
+        g.seq = g.seq.max(meta.ledger_id);
+        g.ledgers.insert(meta.ledger_id, meta.clone());
         Ok(meta)
     }
 
     fn compare_and_swap(&self, expected_version: u64, mut meta: LedgerMeta) -> Result<LedgerMeta> {
         let mut g = self.inner.lock().expect("meta");
         let cur = g
+            .ledgers
             .get(&meta.ledger_id)
             .ok_or(Error::NotFound(meta.ledger_id))?;
         if cur.meta_version != expected_version {
             return Err(Error::VersionConflict(meta.ledger_id));
         }
         meta.meta_version = expected_version + 1;
-        g.insert(meta.ledger_id, meta.clone());
+        g.ledgers.insert(meta.ledger_id, meta.clone());
         Ok(meta)
+    }
+
+    fn allocate_ledger_id(&self) -> Result<LedgerId> {
+        let mut g = self.inner.lock().expect("meta");
+        g.seq = g.seq.saturating_add(1);
+        Ok(g.seq)
+    }
+
+    fn list_ledger_ids(&self) -> Result<Vec<LedgerId>> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("meta")
+            .ledgers
+            .keys()
+            .copied()
+            .collect())
+    }
+
+    fn delete(&self, ledger_id: LedgerId) -> Result<()> {
+        let mut g = self.inner.lock().expect("meta");
+        if g.ledgers.remove(&ledger_id).is_none() {
+            return Err(Error::NotFound(ledger_id));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Quorum;
+
+    #[test]
+    fn allocate_skips_past_explicit_creates() {
+        let store = MemoryMetaStore::new();
+        assert_eq!(store.allocate_ledger_id().unwrap(), 1);
+        let meta = LedgerMeta::new_open(5, Quorum::ONE, vec!["b0".into()], b"k").unwrap();
+        store.create(meta).unwrap();
+        assert_eq!(store.allocate_ledger_id().unwrap(), 6);
+        assert_eq!(store.list_ledger_ids().unwrap(), vec![5]);
     }
 }

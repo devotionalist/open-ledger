@@ -36,8 +36,23 @@ pub fn advance_lac(lac: i64, completed: &BTreeSet<EntryId>) -> i64 {
     cur
 }
 
+/// Allocate a ledger id from OL Metadata, then [`create_open_ledger`].
+///
+/// Preferred entry point for brokers: ids come from the metadata sequence, not the caller.
+pub fn create_open_ledger_allocated(
+    metas: &dyn LedgerMetaStore,
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    quorum: Quorum,
+    ensemble: Ensemble,
+    master_key: &[u8],
+) -> Result<LedgerMeta> {
+    let ledger_id = metas.allocate_ledger_id()?;
+    create_open_ledger(metas, bookies, ledger_id, quorum, ensemble, master_key)
+}
+
 /// Create metadata, then `createLedger` on every ensemble member.
 ///
+/// Prefer [`create_open_ledger_allocated`] so ledger ids stay under OL Metadata.
 /// If metadata already exists with the same quorum, ensemble, and master key, provisioning is retried.
 pub fn create_open_ledger(
     metas: &dyn LedgerMetaStore,
@@ -73,16 +88,21 @@ pub fn create_open_ledger(
     Ok(stored)
 }
 
-/// `createLedger` on each bookie in `ensemble`.
+/// `createLedger` on each bookie in `ensemble` (in parallel).
 pub fn create_ledger_on_ensemble(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     ensemble: &[BookieId],
     ledger_id: LedgerId,
     master_key: &[u8],
 ) -> Result<()> {
-    for id in ensemble {
-        let bookie = bookies.get(id).ok_or(Error::NotEnoughBookies)?;
-        bookie.create_ledger(ledger_id, master_key)?;
+    // `parallel_on` skips missing ids; require the full ensemble up front.
+    if ensemble.iter().any(|id| !bookies.contains_key(id)) {
+        return Err(Error::NotEnoughBookies);
+    }
+    for res in parallel_on(bookies, ensemble, |bookie| {
+        bookie.create_ledger(ledger_id, master_key)
+    }) {
+        res?;
     }
     Ok(())
 }
@@ -108,30 +128,44 @@ pub fn append_entry(
     let targets = write_set(ensemble, meta.quorum.qw, entry_id)?;
     let ledger_id = meta.ledger_id;
     let master_key = meta.master_key.as_slice();
-    let results = parallel_write_set(bookies, &targets, |bookie| {
+    let results = parallel_on(bookies, &targets, |bookie| {
         bookie.add_entry(ledger_id, entry_id, lac, payload.clone(), master_key)
     });
     aggregate_write_acks(ledger_id, meta.quorum.qa as usize, results)
 }
 
-/// Contact each present write-set bookie on a scoped thread; join all before return.
-fn parallel_write_set<'a>(
+/// Contact each present target bookie on a scoped thread; join all before return.
+fn parallel_on<'a, T: Send>(
     bookies: &'a HashMap<BookieId, &dyn Bookie>,
     targets: &[BookieId],
-    op: impl Fn(&dyn Bookie) -> Result<()> + Sync,
-) -> Vec<Result<()>> {
+    op: impl Fn(&dyn Bookie) -> T + Sync,
+) -> Vec<T> {
+    parallel_labeled(bookies, targets, op)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// Like [`parallel_on`], but pairs each result with the bookie id.
+fn parallel_labeled<'a, T: Send>(
+    bookies: &'a HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    op: impl Fn(&dyn Bookie) -> T + Sync,
+) -> Vec<(BookieId, T)> {
     std::thread::scope(|scope| {
+        let op = &op;
         let mut handles = Vec::with_capacity(targets.len());
         for id in targets {
             let Some(bookie) = bookies.get(id) else {
                 continue;
             };
             let bookie = *bookie;
-            handles.push(scope.spawn(|| op(bookie)));
+            let id = id.clone();
+            handles.push(scope.spawn(move || (id, op(bookie))));
         }
         handles
             .into_iter()
-            .map(|h| h.join().expect("write-set join"))
+            .map(|h| h.join().expect("bookie parallel join"))
             .collect()
     })
 }
@@ -344,23 +378,28 @@ fn recover_once(
 
 /// Fence ensemble members until every fragment has write-quorum coverage.
 fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<()> {
-    let mut fenced = HashSet::new();
     let mut seen = HashSet::new();
+    let mut targets = Vec::new();
     for frag in &meta.fragments {
         for id in &frag.ensemble {
-            if !seen.insert(id.clone()) {
-                continue;
+            if seen.insert(id.clone()) {
+                targets.push(id.clone());
             }
-            let Some(bookie) = bookies.get(id) else {
-                continue;
-            };
-            match bookie.fence_ledger(meta.ledger_id, &meta.master_key) {
-                Ok(()) => {
-                    fenced.insert(id.clone());
-                }
-                Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(meta.ledger_id)),
-                Err(_) => {}
+        }
+    }
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.as_slice();
+    let results = parallel_labeled(bookies, &targets, |bookie| {
+        bookie.fence_ledger(ledger_id, master_key)
+    });
+    let mut fenced = HashSet::new();
+    for (id, res) in results {
+        match res {
+            Ok(()) => {
+                fenced.insert(id);
             }
+            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(ledger_id)),
+            Err(_) => {}
         }
     }
     for frag in &meta.fragments {
@@ -379,13 +418,12 @@ fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Resul
         .last()
         .ok_or_else(|| Error::InvalidArgument("ledger has no fragments".into()))?
         .ensemble;
+    let ledger_id = meta.ledger_id;
+    let results = parallel_on(bookies, ensemble, |bookie| bookie.read_last_confirmed(ledger_id));
     let mut heard = 0usize;
     let mut max_lac = -1i64;
-    for id in ensemble {
-        let Some(bookie) = bookies.get(id) else {
-            continue;
-        };
-        match bookie.read_last_confirmed(meta.ledger_id) {
+    for res in results {
+        match res {
             Ok(lac) => {
                 heard += 1;
                 if lac > max_lac {
@@ -450,29 +488,24 @@ fn probe_entry(
 ) -> Result<Option<Entry>> {
     let ensemble = &fragment_for(meta, entry_id)?.ensemble;
     let targets = write_set(ensemble, meta.quorum.qw, entry_id)?;
-    let mut found: Option<Entry> = None;
-    let mut any_down = false;
-    let mut any_absence = false;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
-            any_down = true;
-            continue;
-        };
+    let mut any_down = targets.iter().any(|id| !bookies.contains_key(id));
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.as_slice();
+    let results = parallel_on(bookies, &targets, |bookie| {
         if fence {
-            if let Err(err) = bookie.fence_ledger(meta.ledger_id, &meta.master_key) {
-                if matches!(err, Error::Unauthorized(_)) {
-                    return Err(Error::Unauthorized(meta.ledger_id));
-                }
-                any_down = true;
-                continue;
-            }
+            bookie.fence_ledger(ledger_id, master_key)?;
         }
-        match bookie.read_entry(meta.ledger_id, entry_id) {
+        bookie.read_entry(ledger_id, entry_id)
+    });
+    let mut found: Option<Entry> = None;
+    let mut any_absence = false;
+    for res in results {
+        match res {
             Ok(entry) => {
                 if let Some(prev) = &found {
                     if prev.payload.as_ref() != entry.payload.as_ref() {
                         return Err(Error::Conflict {
-                            ledger_id: meta.ledger_id,
+                            ledger_id,
                             entry_id,
                         });
                     }
@@ -481,6 +514,9 @@ fn probe_entry(
                 }
             }
             Err(Error::NoSuchEntry { .. } | Error::NotFound(_)) => any_absence = true,
+            Err(Error::Unauthorized(_)) if fence => {
+                return Err(Error::Unauthorized(ledger_id));
+            }
             Err(_) => any_down = true,
         }
     }
@@ -503,7 +539,7 @@ fn repair(
     let targets = write_set(ensemble, meta.quorum.qw, entry.entry_id)?;
     let ledger_id = meta.ledger_id;
     let master_key = meta.master_key.as_slice();
-    let results = parallel_write_set(bookies, &targets, |bookie| {
+    let results = parallel_on(bookies, &targets, |bookie| {
         bookie.recovery_add_entry(
             ledger_id,
             entry.entry_id,

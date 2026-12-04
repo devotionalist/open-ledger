@@ -9,6 +9,11 @@ use crate::types::{BookieId, LedgerId};
 /// Namespace prefix for all open-ledger keys in the coordination store.
 pub const ROOT: &str = "/open-ledger";
 
+/// Monotonic ledger-id sequence: `/open-ledger/seq/ledger_id` (u64 little-endian value).
+pub fn ledger_id_seq_key() -> &'static str {
+    "/open-ledger/seq/ledger_id"
+}
+
 /// Ledger metadata key: `/open-ledger/ledgers/{id}`.
 pub fn ledger_key(ledger_id: LedgerId) -> String {
     format!("{ROOT}/ledgers/{ledger_id}")

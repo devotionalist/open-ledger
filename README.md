@@ -21,7 +21,7 @@ Canonical design: `open-message/docs/design/01-ledger.md`, `17-storage-vs-bookke
 | Crate | Role |
 |---|---|
 | `open-ledger` | Library: types, `MemoryBookie`, `LocalBookie` |
-| `openledgerd` | Bookie process: Callback gRPC `:3181` (`spawn_blocking` WorkPool) |
+| `openledgerd` | Bookie process: Callback gRPC `:3181` (dedicated WorkPool) |
 
 ## Quick start
 

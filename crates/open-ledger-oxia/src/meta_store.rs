@@ -37,6 +37,42 @@ impl<C: CoordStore> OxiaMetaStore<C> {
         meta.meta_version = version_u64(version)?;
         Ok(meta)
     }
+
+    /// Advance `/open-ledger/seq/ledger_id` so the next allocate is `> id`.
+    fn bump_seq_at_least(&self, id: u64) -> Result<()> {
+        let key = keys::ledger_id_seq_key();
+        loop {
+            match self.coord.get(key) {
+                Err(Error::NotFound(_)) => {
+                    match self
+                        .coord
+                        .put(key, &id.to_le_bytes(), PutExpect::NotExists, false)
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(Error::AlreadyExists(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(rec) => {
+                    let cur = decode_seq(&rec.value)?;
+                    if cur >= id {
+                        return Ok(());
+                    }
+                    match self.coord.put(
+                        key,
+                        &id.to_le_bytes(),
+                        PutExpect::Version(rec.version_id),
+                        false,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(Error::VersionConflict(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
@@ -55,7 +91,9 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
         let ledger_id = meta.ledger_id;
         let mut stored = meta;
         stored.meta_version = 0;
-        self.put_meta(ledger_id, stored, PutExpect::NotExists)
+        let out = self.put_meta(ledger_id, stored, PutExpect::NotExists)?;
+        self.bump_seq_at_least(ledger_id)?;
+        Ok(out)
     }
 
     fn compare_and_swap(&self, expected_version: u64, meta: LedgerMeta) -> Result<LedgerMeta> {
@@ -65,6 +103,61 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
         stored.meta_version = expected_version;
         self.put_meta(ledger_id, stored, PutExpect::Version(expected))
     }
+
+    fn allocate_ledger_id(&self) -> Result<u64> {
+        let key = keys::ledger_id_seq_key();
+        loop {
+            match self.coord.get(key) {
+                Err(Error::NotFound(_)) => {
+                    match self
+                        .coord
+                        .put(key, &1u64.to_le_bytes(), PutExpect::NotExists, false)
+                    {
+                        Ok(_) => return Ok(1),
+                        Err(Error::AlreadyExists(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(rec) => {
+                    let cur = decode_seq(&rec.value)?;
+                    let next = cur.checked_add(1).ok_or_else(|| {
+                        Error::InvalidArgument("ledger id sequence overflow".into())
+                    })?;
+                    match self.coord.put(
+                        key,
+                        &next.to_le_bytes(),
+                        PutExpect::Version(rec.version_id),
+                        false,
+                    ) {
+                        Ok(_) => return Ok(next),
+                        Err(Error::VersionConflict(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn list_ledger_ids(&self) -> Result<Vec<u64>> {
+        let recs = self
+            .coord
+            .range_scan(keys::ledgers_prefix(), keys::ledgers_prefix_end())?;
+        let mut ids = Vec::with_capacity(recs.len());
+        for rec in recs {
+            if let Some(id) = keys::parse_ledger_id_suffix(&rec.key, keys::ledgers_prefix()) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn delete(&self, ledger_id: u64) -> Result<()> {
+        self.coord
+            .delete(&keys::ledger_key(ledger_id), None)
+            .map_err(|e| remap_not_found(e, ledger_id))
+    }
 }
 
 fn encode_meta(meta: &LedgerMeta) -> Result<Vec<u8>> {
@@ -73,6 +166,13 @@ fn encode_meta(meta: &LedgerMeta) -> Result<Vec<u8>> {
 
 fn decode_meta(bytes: &[u8]) -> Result<LedgerMeta> {
     serde_json::from_slice(bytes).map_err(|e| Error::Codec(format!("ledger meta json: {e}")))
+}
+
+fn decode_seq(bytes: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::Codec("ledger id seq must be 8 bytes".into()))?;
+    Ok(u64::from_le_bytes(arr))
 }
 
 fn version_u64(v: i64) -> Result<u64> {
@@ -130,5 +230,18 @@ mod tests {
             store.compare_and_swap(created.meta_version, swapped.clone()),
             Err(Error::VersionConflict(7))
         ));
+    }
+
+    #[test]
+    fn allocate_is_monotonic_and_avoids_create_collision() {
+        let store = OxiaMetaStore::new(MemoryCoordStore::new());
+        assert_eq!(store.allocate_ledger_id().unwrap(), 1);
+        assert_eq!(store.allocate_ledger_id().unwrap(), 2);
+        let meta = LedgerMeta::new_open(10, Quorum::ONE, vec!["b0".into()], b"k").unwrap();
+        store.create(meta).unwrap();
+        assert_eq!(store.allocate_ledger_id().unwrap(), 11);
+        assert_eq!(store.list_ledger_ids().unwrap(), vec![10]);
+        store.delete(10).unwrap();
+        assert!(store.list_ledger_ids().unwrap().is_empty());
     }
 }
