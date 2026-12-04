@@ -36,6 +36,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use disk::LedgerFdCache;
+
 /// Disk checkpoint is rewritten after this many durable journal bytes (or on flush).
 const CKPT_WRITE_BYTES: u64 = 1024 * 1024;
 
@@ -237,6 +239,15 @@ fn scan_journal_dir(dir: &Path) -> Result<(Vec<(u64, Rec)>, u64)> {
     Ok((records, expected_start))
 }
 
+/// Background journal segment GC cursor.
+struct JournalGcState {
+    /// Highest on-disk checkpoint the GC thread should reclaim up to.
+    pending: u64,
+    /// Last checkpoint the GC thread finished reclaiming.
+    done: u64,
+    shutdown: bool,
+}
+
 /// Shared journal I/O + force state for appenders and the flusher thread.
 struct JournalShared {
     dir: PathBuf,
@@ -244,17 +255,20 @@ struct JournalShared {
     force: Mutex<JournalForceState>,
     cv: Condvar,
     batch: JournalBatch,
-    /// Completed `sync_all` count.
+    /// Completed journal force (`sync_data`) count.
     force_total: AtomicU64,
     /// Sum of waiter counts observed at each force (for average batch size).
     force_waiters_sum: AtomicU64,
+    gc: Mutex<JournalGcState>,
+    gc_cv: Condvar,
 }
 
-/// Append-only segmented journal with a dedicated group-commit flusher thread.
+/// Append-only segmented journal with dedicated flusher + GC threads.
 struct GroupJournal {
     inner: Arc<JournalShared>,
     /// Joined in [`Drop`] after signaling shutdown.
     flusher: Option<JoinHandle<()>>,
+    gc_thread: Option<JoinHandle<()>>,
 }
 
 impl GroupJournal {
@@ -283,19 +297,31 @@ impl GroupJournal {
             batch,
             force_total: AtomicU64::new(0),
             force_waiters_sum: AtomicU64::new(0),
+            gc: Mutex::new(JournalGcState {
+                pending: tip,
+                done: tip,
+                shutdown: false,
+            }),
+            gc_cv: Condvar::new(),
         });
         let worker = Arc::clone(&inner);
         let flusher = thread::Builder::new()
             .name("ol-journal-flush".into())
             .spawn(move || worker.flush_loop())
             .map_err(Error::Io)?;
+        let gc_worker = Arc::clone(&inner);
+        let gc_thread = thread::Builder::new()
+            .name("ol-journal-gc".into())
+            .spawn(move || gc_worker.gc_loop())
+            .map_err(Error::Io)?;
         Ok(Self {
             inner,
             flusher: Some(flusher),
+            gc_thread: Some(gc_thread),
         })
     }
 
-    /// Append `bytes` and block until the flusher's `sync_all` covers global `end_off`.
+    /// Append `bytes` and block until the flusher's `sync_data` covers global `end_off`.
     fn append_force(&self, bytes: &[u8]) -> Result<u64> {
         let end_off = {
             let mut f = self.inner.file.lock().expect("journal file");
@@ -367,28 +393,29 @@ impl GroupJournal {
         self.inner.force.lock().expect("journal force").active_start
     }
 
-    /// Delete sealed segments fully covered by `checkpoint`. Keeps the active segment.
-    fn gc_sealed_segments(&self, checkpoint: u64) -> Result<usize> {
+    /// Ask the GC thread to reclaim sealed segments covered by `checkpoint` (non-blocking).
+    fn schedule_gc(&self, checkpoint: u64) {
         if self.inner.batch.max_segment_bytes == 0 {
-            return Ok(0);
+            return;
         }
-        let active = self.active_start();
-        let mut removed = 0usize;
-        for (start, path) in list_journal_segments(&self.inner.dir)? {
-            if start == active {
-                continue;
-            }
-            let len = fs::metadata(&path)?.len();
-            let end = start + len;
-            if end <= checkpoint {
-                fs::remove_file(&path)?;
-                removed += 1;
-            }
+        let mut g = self.inner.gc.lock().expect("journal gc");
+        if checkpoint > g.pending {
+            g.pending = checkpoint;
+            self.inner.gc_cv.notify_all();
         }
-        if removed > 0 {
-            let _ = File::open(&self.inner.dir).and_then(|d| d.sync_all());
+    }
+
+    /// Run GC up to `checkpoint` and wait until the GC thread catches up (flush / tests).
+    fn gc_sync(&self, checkpoint: u64) -> Result<()> {
+        if self.inner.batch.max_segment_bytes == 0 {
+            return Ok(());
         }
-        Ok(removed)
+        self.schedule_gc(checkpoint);
+        let mut g = self.inner.gc.lock().expect("journal gc");
+        while g.done < checkpoint && !g.shutdown {
+            g = self.inner.gc_cv.wait(g).expect("journal gc cv");
+        }
+        Ok(())
     }
 }
 
@@ -401,6 +428,14 @@ impl Drop for GroupJournal {
             self.inner.cv.notify_all();
         }
         if let Some(handle) = self.flusher.take() {
+            let _ = handle.join();
+        }
+        {
+            let mut g = self.inner.gc.lock().expect("journal gc");
+            g.shutdown = true;
+            self.inner.gc_cv.notify_all();
+        }
+        if let Some(handle) = self.gc_thread.take() {
             let _ = handle.join();
         }
     }
@@ -481,7 +516,8 @@ impl JournalShared {
             };
 
             // Lock order: never hold `force` while taking `file` (append holds file→force).
-            let sync_res = self.file.lock().expect("journal file").sync_all();
+            // Append-only journal: `sync_data` (fdatasync) is enough for payload durability.
+            let sync_res = self.file.lock().expect("journal file").sync_data();
 
             let mut st = self.force.lock().expect("journal force");
             match sync_res {
@@ -497,6 +533,50 @@ impl JournalShared {
             }
             self.cv.notify_all();
         }
+    }
+
+    /// Background sealed-segment reclaim (off the mutate hot path).
+    fn gc_loop(&self) {
+        loop {
+            let checkpoint = {
+                let mut g = self.gc.lock().expect("journal gc");
+                loop {
+                    if g.shutdown && g.pending <= g.done {
+                        return;
+                    }
+                    if g.pending > g.done {
+                        break;
+                    }
+                    g = self.gc_cv.wait(g).expect("journal gc cv");
+                }
+                g.pending
+            };
+            let active = self.force.lock().expect("journal force").active_start;
+            let _ = Self::gc_sealed_segments(&self.dir, active, checkpoint);
+            let mut g = self.gc.lock().expect("journal gc");
+            g.done = g.done.max(checkpoint);
+            self.gc_cv.notify_all();
+        }
+    }
+
+    /// Delete sealed segments fully covered by `checkpoint`. Keeps the active segment.
+    fn gc_sealed_segments(dir: &Path, active: u64, checkpoint: u64) -> Result<usize> {
+        let mut removed = 0usize;
+        for (start, path) in list_journal_segments(dir)? {
+            if start == active {
+                continue;
+            }
+            let len = fs::metadata(&path)?.len();
+            let end = start + len;
+            if end <= checkpoint {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(removed)
     }
 }
 
@@ -523,16 +603,17 @@ struct EntriesShared {
     batch: EntriesBatch,
     force_total: AtomicU64,
     force_waiters_sum: AtomicU64,
+    fds: Arc<LedgerFdCache>,
 }
 
-/// Group `sync_all` over dirty `entries.bin` (+ sibling `index.bin`) via a dedicated flusher.
+/// Group `sync_data` over dirty `entries.bin` (+ sibling `index.bin`) via a dedicated flusher.
 struct GroupEntries {
     inner: Arc<EntriesShared>,
     flusher: Option<JoinHandle<()>>,
 }
 
 impl GroupEntries {
-    fn new(batch: EntriesBatch) -> Result<Self> {
+    fn new(batch: EntriesBatch, fds: Arc<LedgerFdCache>) -> Result<Self> {
         let batch = batch.validated()?;
         let inner = Arc::new(EntriesShared {
             force: Mutex::new(EntriesForceState {
@@ -548,6 +629,7 @@ impl GroupEntries {
             batch,
             force_total: AtomicU64::new(0),
             force_waiters_sum: AtomicU64::new(0),
+            fds,
         });
         let worker = Arc::clone(&inner);
         let flusher = thread::Builder::new()
@@ -680,9 +762,7 @@ impl EntriesShared {
                 (paths, sync_to, waiters)
             };
 
-            let sync_res: Result<()> = paths
-                .iter()
-                .try_for_each(|p| disk::sync_entries_and_index(p));
+            let sync_res = self.fds.sync_entries_batch(&paths);
 
             let mut st = self.force.lock().expect("entries force");
             match sync_res {
@@ -836,6 +916,8 @@ pub struct LocalBookie {
     state: Mutex<BookieState>,
     journal: GroupJournal,
     entries: GroupEntries,
+    /// Cached ledger entries/index FDs for append + force.
+    fds: Arc<LedgerFdCache>,
     /// Per-ledger FIFO apply + persist (parallel across ledgers).
     ledger_apply: LedgerApplyGate,
     /// Serialize checkpoint after data durability, in journal-offset order.
@@ -911,14 +993,16 @@ impl LocalBookie {
             disk::write_checkpoint(&root, tip)?;
         }
 
+        let fds = Arc::new(LedgerFdCache::new());
         let journal = GroupJournal::open(&jdir, active_start, tip, journal_batch)?;
-        let entries = GroupEntries::new(entries_batch)?;
+        let entries = GroupEntries::new(entries_batch, Arc::clone(&fds))?;
         Ok(Self {
             root,
             bookie_id,
             state: Mutex::new(state),
             journal,
             entries,
+            fds,
             ledger_apply: LedgerApplyGate::new(),
             ckpt: Mutex::new(CheckpointState {
                 next_off: tip,
@@ -1001,7 +1085,9 @@ impl LocalBookie {
     pub fn flush(&self) -> Result<()> {
         self.journal.force_all()?;
         self.entries.force_all()?;
-        self.flush_checkpoint_disk()
+        self.flush_checkpoint_disk()?;
+        let cp = self.ckpt.lock().expect("ckpt").disk;
+        self.journal.gc_sync(cp)
     }
 
     /// Force the checkpoint file up to the in-memory contiguous prefix.
@@ -1207,8 +1293,8 @@ impl LocalBookie {
             self.ckpt_cv.notify_all();
             entries_res.and(ckpt_res)?;
         }
-        // GC only against the on-disk checkpoint. If rotation left sealed segments
-        // ahead of `disk`, catch the file up to `next_off` so GC can reclaim them.
+        // GC only against the on-disk checkpoint (background). If rotation left
+        // sealed segments ahead of `disk`, catch the file up so GC can reclaim them.
         {
             let mut ckpt = self.ckpt.lock().expect("ckpt");
             if ckpt.next_off > ckpt.disk && self.journal.active_start() > ckpt.disk {
@@ -1217,7 +1303,7 @@ impl LocalBookie {
             }
             let cp = ckpt.disk;
             drop(ckpt);
-            let _ = self.journal.gc_sealed_segments(cp);
+            self.journal.schedule_gc(cp);
         }
         Ok(())
     }
@@ -1268,7 +1354,7 @@ impl LocalBookie {
                         Error::InvalidArgument("add persist requires in-memory payload".into())
                     })?
                 };
-                let paths = disk::append_entry_write(&self.root, *ledger_id, &entry)?;
+                let paths = self.fds.append_entry(&self.root, *ledger_id, &entry)?;
                 self.state.lock().expect("state").set_entry_disk_loc(
                     *ledger_id,
                     *entry_id,
@@ -1278,6 +1364,7 @@ impl LocalBookie {
                 Ok(Some(paths.entries))
             }
             Rec::Delete { ledger_id } => {
+                self.fds.invalidate(*ledger_id);
                 disk::remove_ledger_dir(&self.root, *ledger_id)?;
                 Ok(None)
             }
@@ -1818,6 +1905,8 @@ mod tests {
                 }
             }
             assert!(saw_rotate, "expected segment rotation (active_start > 0)");
+            // Flush waits for background journal GC to catch the on-disk checkpoint.
+            b.flush().unwrap();
             let segs = list_journal_segments(&jdir).unwrap();
             // Checkpoint covers sealed segments ⇒ GC leaves the active file.
             assert_eq!(

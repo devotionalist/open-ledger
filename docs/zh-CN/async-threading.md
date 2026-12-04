@@ -28,7 +28,7 @@ openledgerd BookieService (tonic async_trait)
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+spawn_blocking`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。
-- **Group commit**：journal 与 entries 各有独立 flusher 线程——调用方只等 ticket；有工作后攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64）（`0` = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；checkpoint 推进仍全局有序，并可合并磁盘重写。每个 RPC 仍须等到覆盖本条的 force 完成后再 Finish。客户端优先 pipeline / 异步多 in-flight，才能填满合批窗口。
+- **Group commit**：journal 与 entries 各有独立 flusher 线程——调用方只等 ticket；有工作后攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64）（`0` = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；checkpoint 推进仍全局有序，并可合并磁盘重写。entry/index FD 有缓存，force 走 `sync_data`；journal 段 GC 异步。每个 RPC 仍须等到覆盖本条的 force 完成后再 Finish。客户端优先 `PipelineWriter` / 异步多 in-flight（`submit` 不等 Qa，`confirm` 再等），才能填满合批窗口。
 
 ## Go 客户端（`open-ledger-client-go`）
 

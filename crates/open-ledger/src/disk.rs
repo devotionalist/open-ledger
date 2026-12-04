@@ -11,11 +11,15 @@
 //! After journal replay on open, `rebuild_ledgers` may rewrite `entries.bin`
 //! and `index.bin` once so files match memory. That path is recovery, not the
 //! write path.
+//!
+//! Hot appends keep open FDs in [`LedgerFdCache`] and force with `sync_data`
+//! (`fdatasync`); parent directories are synced once per force batch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -31,8 +35,7 @@ const INDEX_REC_LEN: usize = 24;
 
 /// Result of appending one entry: entries path to force and the OLE2 record offset.
 ///
-/// `index.bin` is written in the same call; force uses [`sync_entries_and_index`]
-/// which syncs the sibling index beside `entries`.
+/// `index.bin` is written in the same call; force uses [`LedgerFdCache::sync_entries_batch`].
 pub(crate) struct AppendPaths {
     /// `entries.bin` path (force also syncs sibling `index.bin`).
     pub entries: PathBuf,
@@ -87,57 +90,142 @@ pub(crate) fn persist_meta(root: &Path, ledger_id: LedgerId, led: &LedgerMem) ->
     Ok(())
 }
 
-/// Append one OLE2 entry and OLI1 index record without fsync.
-pub(crate) fn append_entry_write(
-    root: &Path,
-    ledger_id: LedgerId,
-    entry: &Entry,
-) -> Result<AppendPaths> {
+/// Open `entries.bin` + `index.bin` handles for hot append / `sync_data`.
+struct LedgerFds {
+    entries: File,
+    index: File,
+    entries_path: PathBuf,
+    dir: PathBuf,
+}
+
+/// Process-wide (per bookie) cache of ledger entry/index FDs.
+pub(crate) struct LedgerFdCache {
+    open: Mutex<HashMap<LedgerId, LedgerFds>>,
+}
+
+impl LedgerFdCache {
+    /// Empty cache.
+    pub(crate) fn new() -> Self {
+        Self {
+            open: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Append one OLE2 + OLI1 record using a cached (or newly opened) FD pair.
+    pub(crate) fn append_entry(
+        &self,
+        root: &Path,
+        ledger_id: LedgerId,
+        entry: &Entry,
+    ) -> Result<AppendPaths> {
+        use std::collections::hash_map::Entry as MapEntry;
+        let mut g = self.open.lock().expect("ledger fd cache");
+        let fds = match g.entry(ledger_id) {
+            MapEntry::Occupied(e) => e.into_mut(),
+            MapEntry::Vacant(e) => e.insert(open_ledger_fds(root, ledger_id)?),
+        };
+        // Not O_APPEND: seek End before each write (LocalBookie gates per ledger).
+        let offset = fds.entries.seek(SeekFrom::End(0))?;
+        fds.entries.write_all(&encode_entry_record(entry)?)?;
+        fds.index.seek(SeekFrom::End(0))?;
+        fds.index
+            .write_all(&encode_index_record(entry.entry_id, offset, entry.lac))?;
+        Ok(AppendPaths {
+            entries: fds.entries_path.clone(),
+            offset,
+        })
+    }
+
+    /// `sync_data` every path's entries+index; parent dirs once per unique dir.
+    pub(crate) fn sync_entries_batch(&self, entries_paths: &[PathBuf]) -> Result<()> {
+        let mut parents = HashSet::new();
+        let mut fallback = Vec::new();
+        {
+            let mut g = self.open.lock().expect("ledger fd cache");
+            for path in entries_paths {
+                let ledger_id = ledger_id_from_entries_path(path)?;
+                if let Some(fds) = g.get_mut(&ledger_id) {
+                    fds.entries.sync_data()?;
+                    fds.index.sync_data()?;
+                    parents.insert(fds.dir.clone());
+                } else {
+                    // FD was closed (delete) or never cached — open briefly.
+                    fallback.push(path.clone());
+                }
+            }
+        }
+        for path in &fallback {
+            sync_entries_and_index_fallback(path)?;
+        }
+        for dir in parents {
+            File::open(&dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Drop cached FDs when a ledger directory is removed.
+    pub(crate) fn invalidate(&self, ledger_id: LedgerId) {
+        self.open.lock().expect("ledger fd cache").remove(&ledger_id);
+    }
+}
+
+fn open_ledger_fds(root: &Path, ledger_id: LedgerId) -> Result<LedgerFds> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
     let entries_path = dir.join("entries.bin");
     let index_path = dir.join("index.bin");
     ensure_entries_header(&entries_path)?;
     ensure_index_header(&index_path)?;
-
-    let mut entries = open_append(&entries_path)?;
-    // Offset of the new record = current end (after magic / prior records).
-    let offset = entries.seek(SeekFrom::End(0))?;
-    entries.write_all(&encode_entry_record(entry)?)?;
-
-    let mut index = open_append(&index_path)?;
-    index.write_all(&encode_index_record(entry.entry_id, offset, entry.lac))?;
-
-    Ok(AppendPaths {
-        entries: entries_path,
-        offset,
+    // Read+write (not O_APPEND) so we can seek for the OLE2 offset.
+    Ok(LedgerFds {
+        entries: open_rw(&entries_path)?,
+        index: open_rw(&index_path)?,
+        entries_path,
+        dir,
     })
 }
 
-fn open_append(path: &Path) -> Result<File> {
+fn open_rw(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
-        .append(true)
+        .read(true)
+        .write(true)
         .open(path)?)
 }
 
-/// Sync `entries.bin` and sibling `index.bin`, plus parent directory.
-pub(crate) fn sync_entries_and_index(entries_path: &Path) -> Result<()> {
-    sync_file_and_parent(entries_path)?;
+fn ledger_id_from_entries_path(entries_path: &Path) -> Result<LedgerId> {
+    let dir = entries_path
+        .parent()
+        .ok_or_else(|| Error::InvalidArgument("entries path has no parent".into()))?;
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::Codec("ledger directory name is not utf-8".into()))?;
+    name.parse()
+        .map_err(|_| Error::Codec(format!("bad ledger directory {name}")))
+}
+
+/// Append one OLE2 entry and OLI1 index record without fsync (uncached; tests).
+#[cfg(test)]
+pub(crate) fn append_entry_write(
+    root: &Path,
+    ledger_id: LedgerId,
+    entry: &Entry,
+) -> Result<AppendPaths> {
+    LedgerFdCache::new().append_entry(root, ledger_id, entry)
+}
+
+fn sync_entries_and_index_fallback(entries_path: &Path) -> Result<()> {
+    {
+        let f = OpenOptions::new().write(true).open(entries_path)?;
+        f.sync_data()?;
+    }
     if let Some(parent) = entries_path.parent() {
         let index = parent.join("index.bin");
         if index.exists() {
-            File::open(&index)?.sync_all()?;
+            OpenOptions::new().write(true).open(&index)?.sync_data()?;
         }
-    }
-    Ok(())
-}
-
-/// `sync_all` the file and its parent directory.
-pub(crate) fn sync_file_and_parent(path: &Path) -> Result<()> {
-    File::open(path)?.sync_all()?;
-    if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }
     Ok(())

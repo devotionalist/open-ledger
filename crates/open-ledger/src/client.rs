@@ -89,8 +89,9 @@ pub fn create_ledger_on_ensemble(
 
 /// Append one entry to its write quorum. Success means at least `Qa` journal acks.
 ///
-/// The ledger metadata must be [`MetaState::Open`]. `lac` is whatever the writer
-/// has already confirmed; this function does not advance it.
+/// Contacts write-set bookies **in parallel** (scoped threads). The ledger metadata
+/// must be [`MetaState::Open`]. `lac` is whatever the writer has already confirmed;
+/// this function does not advance it.
 pub fn append_entry(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,
@@ -105,39 +106,53 @@ pub fn append_entry(
     }
     let ensemble = &fragment_for(meta, entry_id)?.ensemble;
     let targets = write_set(ensemble, meta.quorum.qw, entry_id)?;
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.as_slice();
+    let results = parallel_write_set(bookies, &targets, |bookie| {
+        bookie.add_entry(ledger_id, entry_id, lac, payload.clone(), master_key)
+    });
+    aggregate_write_acks(ledger_id, meta.quorum.qa as usize, results)
+}
+
+/// Contact each present write-set bookie on a scoped thread; join all before return.
+fn parallel_write_set<'a>(
+    bookies: &'a HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    op: impl Fn(&dyn Bookie) -> Result<()> + Sync,
+) -> Vec<Result<()>> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(targets.len());
+        for id in targets {
+            let Some(bookie) = bookies.get(id) else {
+                continue;
+            };
+            let bookie = *bookie;
+            handles.push(scope.spawn(|| op(bookie)));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("write-set join"))
+            .collect()
+    })
+}
+
+/// Shared write-set ack aggregation for append / recovery-add.
+fn aggregate_write_acks(ledger_id: LedgerId, qa: usize, results: Vec<Result<()>>) -> Result<usize> {
     let mut acks = 0usize;
     let mut saw_fence = false;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
-            continue;
-        };
-        match bookie.add_entry(
-            meta.ledger_id,
-            entry_id,
-            lac,
-            payload.clone(),
-            &meta.master_key,
-        ) {
+    for res in results {
+        match res {
             Ok(()) => acks += 1,
             Err(Error::Fenced(_)) => saw_fence = true,
-            Err(Error::Conflict {
-                ledger_id,
-                entry_id,
-            }) => {
-                return Err(Error::Conflict {
-                    ledger_id,
-                    entry_id,
-                });
-            }
-            Err(Error::Unauthorized(id)) => return Err(Error::Unauthorized(id)),
+            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => return Err(e),
             Err(_) => {}
         }
     }
-    if acks >= meta.quorum.qa as usize {
+    if acks >= qa {
         return Ok(acks);
     }
     if saw_fence {
-        return Err(Error::Fenced(meta.ledger_id));
+        return Err(Error::Fenced(ledger_id));
     }
     Err(Error::NotEnoughBookies)
 }
@@ -486,36 +501,18 @@ fn repair(
 ) -> Result<()> {
     let ensemble = &fragment_for(meta, entry.entry_id)?.ensemble;
     let targets = write_set(ensemble, meta.quorum.qw, entry.entry_id)?;
-    let mut acks = 0usize;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
-            continue;
-        };
-        match bookie.recovery_add_entry(
-            meta.ledger_id,
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.as_slice();
+    let results = parallel_write_set(bookies, &targets, |bookie| {
+        bookie.recovery_add_entry(
+            ledger_id,
             entry.entry_id,
             entry.lac,
             entry.payload.clone(),
-            &meta.master_key,
-        ) {
-            Ok(()) => acks += 1,
-            Err(Error::Conflict {
-                ledger_id,
-                entry_id,
-            }) => {
-                return Err(Error::Conflict {
-                    ledger_id,
-                    entry_id,
-                });
-            }
-            Err(_) => {}
-        }
-    }
-    if acks < meta.quorum.qa as usize {
-        Err(Error::NotEnoughBookies)
-    } else {
-        Ok(())
-    }
+            master_key,
+        )
+    });
+    aggregate_write_acks(ledger_id, meta.quorum.qa as usize, results).map(|_| ())
 }
 
 #[cfg(test)]

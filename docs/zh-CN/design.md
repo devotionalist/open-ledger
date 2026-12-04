@@ -157,7 +157,9 @@ prepare（内存校验）
 
 Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**：调用方只登记并等 ticket，由 flusher 统一 `sync_all`；有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**）。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。每个 ack 仍须等到覆盖本条的 force 完成——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
 
-吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）；单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
+吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 在后台线程发起 write-set 追加后立即返回，`confirm` 再等 Qa。`append_entry` 对 write set **并行** 联系 bookie。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
+
+Bookie 热路径缓存 `entries.bin` / `index.bin` FD，force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。
 
 `entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
 
@@ -185,7 +187,7 @@ Pipeline 时，LAC 只沿连续前缀前进：entry 3 先达到 Qa，而 2 还�
 
 未达 Qa 的 entry 可能已经写进少数 bookie。用相同 payload 重试同一 entryId 是幂等的。
 
-`PipelineWriter`：`submit` 把 entry 记入 pending，`confirm` 后才从 pending 去掉。`change_ensemble` **必须**在 pending 为空时、以 `next` 为新 fragment 起点；否则拒绝（BK #4194 / #4924，避免已发往旧 write set 的 entry 被 metadata 挂到新 ensemble）。同步 `LedgerWriter::append` = submit+confirm，天然无此竞态。
+`PipelineWriter`：`submit` 把 entry 记入 pending 并在后台线程发起 write-set 追加；`confirm` 等待 Qa 后再从 pending 去掉。`change_ensemble` **必须**在 pending 为空时、以 `next` 为新 fragment 起点；否则拒绝（BK #4194 / #4924，避免已发往旧 write set 的 entry 被 metadata 挂到新 ensemble）。同步 `LedgerWriter::append` = submit+confirm，天然无此竞态。
 
 ### 6.2 换 ensemble
 
