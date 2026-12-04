@@ -152,7 +152,9 @@ Therefore on a normal return, the ledger directory has already caught up with th
 
 Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying remaining journal files cannot rebuild history that lived only in deleted segments; ledger storage is authoritative for that range.
 
-Journal and `entries.bin` each use **group commit** with **independent** knobs: waiters batch until `max_delay` (default **5ms**) or `max_records` (default **64**), then one `sync_all`; each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
+Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**: callers only register work and wait on a ticket; the flusher alone performs `sync_all`, coalescing up to `max_delay` (default **5ms**) or `max_records` (default **64**) after work appears. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
+
+Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; one-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
 
 `entries.bin` starts with `OLE2`, then appends in order `entryId u64 | lac i64 | len u32 | payload`. The same `entryId` may appear multiple times (e.g. lac-only updates); on load, later writes override earlier ones. A tear at the end is truncated. It is not a second WAL: durable authority for the uncheckpointed suffix remains the journal; `entries.bin` is checkpointed local entry storage and must be written sequentially.
 
@@ -176,11 +178,11 @@ The `lac` sent to bookies is the largest entryId **already confirmed before writ
 
 Under pipelining, LAC advances only along a contiguous prefix: if entry 3 reaches Qa first while 2 has not, LAC stays at 1. External Receipts are released according to that LAC.
 
-`LedgerWriter` / `Writer` are synchronous handles: the next entry is sent only after the previous reaches Qa, so LAC increments by one each time. For pipelining, call `append_entry` directly and merge completions with `advance_lac`.
+`LedgerWriter` is the simple sync handle: the next entry is sent only after the previous reaches Qa. Prefer **`PipelineWriter`** for throughput (and so bookie journal group commit sees concurrent waiters). Lower-level pipelining can also call `append_entry` and merge completions with `advance_lac`.
 
 Entries that did not reach Qa may already be written on a minority of bookies. Retrying the same entryId with the same payload is idempotent.
 
-Pipelined writes use `PipelineWriter`: `submit` records the entry as pending; only after `confirm` is it removed from pending. `change_ensemble` **must** run when pending is empty, with `next` as the new fragment start; otherwise it is rejected (BK #4194 / #4924, avoiding entries already sent to the old write set being hung onto a new ensemble in metadata). Synchronous `append` = submit+confirm, so it has no such race by nature.
+`PipelineWriter`: `submit` records the entry as pending; only after `confirm` is it removed from pending. `change_ensemble` **must** run when pending is empty, with `next` as the new fragment start; otherwise it is rejected (BK #4194 / #4924, avoiding entries already sent to the old write set being hung onto a new ensemble in metadata). Synchronous `LedgerWriter::append` = submit+confirm, so it has no such race by nature.
 
 ### 6.2 Ensemble change
 

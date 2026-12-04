@@ -1,4 +1,8 @@
 //! Sync and pipelined ledger writers (BK #4924 pending / ensemble reconciliation).
+//!
+//! Prefer [`PipelineWriter`] (or an async client with multiple in-flight adds) so the
+//! bookie's journal flusher can coalesce `sync_all`. [`LedgerWriter`] is one-at-a-time and
+//! correct, but serial waits cannot fill a group-commit batch.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,6 +18,9 @@ use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
 /// Single-writer handle. Each append waits for Qa before the next entry id is issued.
+///
+/// Correct and simple; for bookie journal throughput under one client, prefer
+/// [`PipelineWriter`] so multiple adds are in flight on the write set.
 pub struct LedgerWriter<'a> {
     metas: &'a dyn LedgerMetaStore,
     bookies: &'a HashMap<BookieId, &'a dyn Bookie>,
@@ -102,8 +109,11 @@ impl<'a> LedgerWriter<'a> {
     }
 }
 
+/// Pipelined single-writer handle (preferred for throughput).
+///
 /// Tracks in-flight appends so an ensemble change cannot retarget entries that
-/// already left the writer (BK #4194 / #4924).
+/// already left the writer (BK #4194 / #4924). Multiple in-flight adds also let
+/// each bookie's dedicated journal flusher coalesce `sync_all`.
 ///
 /// Contiguous LAC still uses [`advance_lac`]: confirming entry 3 before 2 does
 /// not advance LAC past the hole.

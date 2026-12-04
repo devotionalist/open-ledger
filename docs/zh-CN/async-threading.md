@@ -28,7 +28,7 @@ openledgerd BookieService (tonic async_trait)
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+spawn_blocking`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。
-- **Group commit**：journal waiter 攒到 `--journal-batch-ms`（默认 5）/ `--journal-batch-max`（默认 64）；`entries.bin` 使用独立的 `--entries-batch-ms` / `--entries-batch-max`（默认相同）。每个 RPC 仍须等到覆盖本条的 force 完成后再 Finish。
+- **Group commit**：journal 与 entries 各有独立 flusher 线程——调用方只等 ticket；有工作后攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64）（`0` = 立即 force）。每个 RPC 仍须等到覆盖本条的 force 完成后再 Finish。客户端优先 pipeline / 异步多 in-flight，才能填满合批窗口。
 
 ## Go 客户端（`open-ledger-client-go`）
 

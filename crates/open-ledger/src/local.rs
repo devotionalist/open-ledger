@@ -7,6 +7,11 @@
 //! then checkpoint advances. Segments (`journal-{start}.log`) roll at
 //! [`JournalBatch::max_segment_bytes`]; fully checkpointed sealed segments are deleted.
 //!
+//! Journal and entries group commit each use a **dedicated flusher thread**: callers only
+//! register work + wait on a ticket; the flusher alone runs timed / count-based `sync_all`
+//! (window starts when work appears). Prefer [`crate::PipelineWriter`] / async clients so one
+//! writer fills the batch; set `max_delay` to `0` for minimum serial latency.
+//!
 //! Layout:
 //! ```text
 //! {root}/
@@ -25,7 +30,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -56,12 +62,14 @@ fn validate_batch_max(kind: &str, max_records: usize) -> Result<()> {
     Ok(())
 }
 
-/// Journal group-commit batching: wait up to `max_delay` or `max_records` waiters, then one force.
+/// Journal group-commit batching for the dedicated flusher thread.
 ///
-/// Ack still returns only after a `sync_all` covers that record.
+/// When work is pending, the flusher waits up to `max_delay` or until `max_records` waiters,
+/// then one `sync_all`. `0` delay means force as soon as the flusher runs. Ack still returns
+/// only after a covering `sync_all`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalBatch {
-    /// Max time to wait before forcing the current batch (`0` = force as soon as a flusher runs).
+    /// Max time to coalesce after the first pending waiter (`0` = no time wait).
     pub max_delay: Duration,
     /// Force when at least this many waiters are pending (must be >= 1).
     pub max_records: usize,
@@ -90,12 +98,13 @@ impl JournalBatch {
     }
 }
 
-/// Entries (`entries.bin`) group-commit batching: separate knobs from [`JournalBatch`].
+/// Entries (`entries.bin` + `index.bin`) group-commit batching for a dedicated flusher.
 ///
-/// Ack still returns only after a `sync_all` covers that add's file.
+/// Same window as [`JournalBatch`]: coalesce up to `max_delay` / `max_records` after work
+/// appears. Ack still waits for a covering sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntriesBatch {
-    /// Max time to wait before forcing the current batch (`0` = force as soon as a flusher runs).
+    /// Max time to coalesce after the first pending waiter (`0` = no time wait).
     pub max_delay: Duration,
     /// Force when at least this many waiters are pending (must be >= 1).
     pub max_records: usize,
@@ -127,8 +136,10 @@ struct JournalForceState {
     active_start: u64,
     /// Waiters blocked in [`GroupJournal::append_force`].
     waiters: usize,
-    /// A thread is currently running the batch wait + `sync_all`.
-    flushing: bool,
+    /// Skip the batch delay on the next flush (shutdown / [`GroupJournal::force_all`]).
+    kick: bool,
+    /// Flusher thread should exit once durable catch-up is done.
+    shutdown: bool,
     /// Sticky flush failure shared with waiters in the batch.
     last_err: Option<String>,
     #[cfg(test)]
@@ -218,13 +229,20 @@ fn scan_journal_dir(dir: &Path) -> Result<(Vec<(u64, Rec)>, u64)> {
     Ok((records, expected_start))
 }
 
-/// Append-only segmented journal with timed / count-based group commit (BK-style).
-struct GroupJournal {
+/// Shared journal I/O + force state for appenders and the flusher thread.
+struct JournalShared {
     dir: PathBuf,
     file: Mutex<File>,
     force: Mutex<JournalForceState>,
     cv: Condvar,
     batch: JournalBatch,
+}
+
+/// Append-only segmented journal with a dedicated group-commit flusher thread.
+struct GroupJournal {
+    inner: Arc<JournalShared>,
+    /// Joined in [`Drop`] after signaling shutdown.
+    flusher: Option<JoinHandle<()>>,
 }
 
 impl GroupJournal {
@@ -237,7 +255,7 @@ impl GroupJournal {
             .write(true)
             .truncate(false)
             .open(&path)?;
-        Ok(Self {
+        let inner = Arc::new(JournalShared {
             dir: dir.to_path_buf(),
             file: Mutex::new(file),
             force: Mutex::new(JournalForceState {
@@ -245,16 +263,135 @@ impl GroupJournal {
                 forced_off: tip,
                 active_start,
                 waiters: 0,
-                flushing: false,
+                kick: false,
+                shutdown: false,
                 last_err: None,
                 #[cfg(test)]
                 force_count: 0,
             }),
             cv: Condvar::new(),
             batch,
+        });
+        let worker = Arc::clone(&inner);
+        let flusher = thread::Builder::new()
+            .name("ol-journal-flush".into())
+            .spawn(move || worker.flush_loop())
+            .map_err(|e| Error::Io(e))?;
+        Ok(Self {
+            inner,
+            flusher: Some(flusher),
         })
     }
 
+    /// Append `bytes` and block until the flusher's `sync_all` covers global `end_off`.
+    fn append_force(&self, bytes: &[u8]) -> Result<u64> {
+        let end_off = {
+            let mut f = self.inner.file.lock().expect("journal file");
+            let mut st = self.inner.force.lock().expect("journal force");
+            if self.inner.batch.max_segment_bytes > 0 {
+                let local = f.seek(SeekFrom::End(0))?;
+                if local >= self.inner.batch.max_segment_bytes {
+                    JournalShared::rotate_locked(&mut f, &mut st, &self.inner.dir)?;
+                }
+            }
+            f.seek(SeekFrom::End(0))?;
+            f.write_all(bytes)?;
+            let local_end = f.stream_position()?;
+            let end = st.active_start + local_end;
+            st.written_off = end;
+            st.waiters += 1;
+            st.last_err = None;
+            self.inner.cv.notify_all();
+            end
+        };
+
+        let mut st = self.inner.force.lock().expect("journal force");
+        loop {
+            if let Some(msg) = st.last_err.clone() {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Err(Error::Io(std::io::Error::other(msg)));
+            }
+            if st.forced_off >= end_off {
+                st.waiters = st.waiters.saturating_sub(1);
+                return Ok(end_off);
+            }
+            st = self.inner.cv.wait(st).expect("journal cv");
+        }
+    }
+
+    /// Kick the flusher and wait until durable catch-up (graceful shutdown).
+    fn force_all(&self) -> Result<()> {
+        let mut st = self.inner.force.lock().expect("journal force");
+        if st.forced_off >= st.written_off {
+            return Ok(());
+        }
+        st.kick = true;
+        self.inner.cv.notify_all();
+        let target = st.written_off;
+        loop {
+            if let Some(msg) = st.last_err.clone() {
+                return Err(Error::Io(std::io::Error::other(msg)));
+            }
+            if st.forced_off >= target {
+                return Ok(());
+            }
+            st = self.inner.cv.wait(st).expect("journal cv");
+        }
+    }
+
+    #[cfg(test)]
+    fn force_count(&self) -> u64 {
+        self.inner.force.lock().expect("journal force").force_count
+    }
+
+    fn written_off(&self) -> u64 {
+        self.inner.force.lock().expect("journal force").written_off
+    }
+
+    fn active_start(&self) -> u64 {
+        self.inner.force.lock().expect("journal force").active_start
+    }
+
+    /// Delete sealed segments fully covered by `checkpoint`. Keeps the active segment.
+    fn gc_sealed_segments(&self, checkpoint: u64) -> Result<usize> {
+        if self.inner.batch.max_segment_bytes == 0 {
+            return Ok(0);
+        }
+        let active = self.active_start();
+        let mut removed = 0usize;
+        for (start, path) in list_journal_segments(&self.inner.dir)? {
+            if start == active {
+                continue;
+            }
+            let len = fs::metadata(&path)?.len();
+            let end = start + len;
+            if end <= checkpoint {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = File::open(&self.inner.dir).and_then(|d| d.sync_all());
+        }
+        Ok(removed)
+    }
+}
+
+impl Drop for GroupJournal {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.force.lock().expect("journal force");
+            st.shutdown = true;
+            st.kick = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.flusher.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl JournalShared {
     /// Roll to a new segment starting at the current global tip. Lock order: file then force.
     fn rotate_locked(file: &mut File, force: &mut JournalForceState, dir: &Path) -> Result<()> {
         file.sync_all()?;
@@ -281,69 +418,59 @@ impl GroupJournal {
         Ok(())
     }
 
-    /// Append `bytes` and block until a `sync_all` covers global `end_off`.
-    fn append_force(&self, bytes: &[u8]) -> Result<u64> {
-        let end_off = {
-            let mut f = self.file.lock().expect("journal file");
-            let mut st = self.force.lock().expect("journal force");
-            if self.batch.max_segment_bytes > 0 {
-                let local = f.seek(SeekFrom::End(0))?;
-                if local >= self.batch.max_segment_bytes {
-                    Self::rotate_locked(&mut f, &mut st, &self.dir)?;
-                }
-            }
-            f.seek(SeekFrom::End(0))?;
-            f.write_all(bytes)?;
-            let local_end = f.stream_position()?;
-            let end = st.active_start + local_end;
-            st.written_off = end;
-            st.waiters += 1;
-            st.last_err = None;
-            if st.waiters >= self.batch.max_records {
-                self.cv.notify_all();
-            }
-            end
-        };
-
-        let mut st = self.force.lock().expect("journal force");
+    /// Dedicated flusher: coalesce up to delay / max_records after work appears.
+    fn flush_loop(&self) {
         loop {
-            if let Some(msg) = st.last_err.clone() {
-                st.waiters = st.waiters.saturating_sub(1);
-                return Err(Error::Io(std::io::Error::other(msg)));
-            }
-            if st.forced_off >= end_off {
-                st.waiters = st.waiters.saturating_sub(1);
-                return Ok(end_off);
-            }
-            if st.flushing {
-                st = self.cv.wait(st).expect("journal cv");
-                continue;
-            }
-            st.flushing = true;
-            st = wait_batch_window(
-                st,
-                &self.cv,
-                self.batch.max_delay,
-                self.batch.max_records,
-                |s| s.waiters,
-                |s| s.forced_off >= end_off || s.last_err.is_some(),
-            );
-            if st.forced_off >= end_off || st.last_err.is_some() {
-                st.flushing = false;
-                self.cv.notify_all();
-                continue;
-            }
-            let sync_to = st.written_off;
-            drop(st);
-            let sync_res = {
-                let f = self.file.lock().expect("journal file");
-                f.sync_all()
+            let sync_to = {
+                let mut st = self.force.lock().expect("journal force");
+                loop {
+                    if st.shutdown && st.written_off <= st.forced_off {
+                        return;
+                    }
+                    if st.written_off > st.forced_off {
+                        break;
+                    }
+                    st = self.cv.wait(st).expect("journal cv");
+                }
+
+                let kick = st.kick;
+                st.kick = false;
+                let delay = self.batch.max_delay;
+                // Coalesce from first pending work so staggered waiters still batch.
+                if !kick
+                    && !delay.is_zero()
+                    && st.waiters < self.batch.max_records
+                    && !st.shutdown
+                {
+                    let deadline = Instant::now() + delay;
+                    while st.waiters < self.batch.max_records
+                        && st.written_off > st.forced_off
+                        && !st.shutdown
+                        && !st.kick
+                    {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .cv
+                            .wait_timeout(st, deadline.saturating_duration_since(now))
+                            .expect("journal cv");
+                        st = guard;
+                    }
+                    st.kick = false;
+                }
+
+                st.written_off
             };
-            st = self.force.lock().expect("journal force");
-            st.flushing = false;
+
+            // Lock order: never hold `force` while taking `file` (append holds file→force).
+            let sync_res = self.file.lock().expect("journal file").sync_all();
+
+            let mut st = self.force.lock().expect("journal force");
             match sync_res {
                 Ok(()) => {
-                    st.forced_off = sync_to;
+                    st.forced_off = sync_to.max(st.forced_off);
                     #[cfg(test)]
                     {
                         st.force_count += 1;
@@ -356,69 +483,9 @@ impl GroupJournal {
             self.cv.notify_all();
         }
     }
-
-    /// Best-effort final force (graceful shutdown).
-    fn force_all(&self) -> Result<()> {
-        let sync_to = {
-            let st = self.force.lock().expect("journal force");
-            if st.forced_off >= st.written_off {
-                return Ok(());
-            }
-            st.written_off
-        };
-        {
-            let f = self.file.lock().expect("journal file");
-            f.sync_all()?;
-        }
-        let mut st = self.force.lock().expect("journal force");
-        st.forced_off = sync_to.max(st.forced_off);
-        #[cfg(test)]
-        {
-            st.force_count += 1;
-        }
-        self.cv.notify_all();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn force_count(&self) -> u64 {
-        self.force.lock().expect("journal force").force_count
-    }
-
-    fn written_off(&self) -> u64 {
-        self.force.lock().expect("journal force").written_off
-    }
-
-    fn active_start(&self) -> u64 {
-        self.force.lock().expect("journal force").active_start
-    }
-
-    /// Delete sealed segments fully covered by `checkpoint`. Keeps the active segment.
-    fn gc_sealed_segments(&self, checkpoint: u64) -> Result<usize> {
-        if self.batch.max_segment_bytes == 0 {
-            return Ok(0);
-        }
-        let active = self.active_start();
-        let mut removed = 0usize;
-        for (start, path) in list_journal_segments(&self.dir)? {
-            if start == active {
-                continue;
-            }
-            let len = fs::metadata(&path)?.len();
-            let end = start + len;
-            if end <= checkpoint {
-                fs::remove_file(&path)?;
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            let _ = File::open(&self.dir).and_then(|d| d.sync_all());
-        }
-        Ok(removed)
-    }
 }
 
-/// Shared force state for entries.bin group commit.
+/// Shared force state for entries.bin + index.bin group commit.
 struct EntriesForceState {
     /// Paths written since the last completed force.
     dirty: HashSet<PathBuf>,
@@ -427,54 +494,71 @@ struct EntriesForceState {
     /// Highest ticket covered by a completed force.
     forced_ticket: u64,
     waiters: usize,
-    flushing: bool,
+    /// Skip the batch delay on the next flush (shutdown / [`GroupEntries::force_all`]).
+    kick: bool,
+    /// Flusher thread should exit once durable catch-up is done.
+    shutdown: bool,
     last_err: Option<String>,
     #[cfg(test)]
     force_count: u64,
 }
 
-/// Timed / count-based group `sync_all` over dirty `entries.bin` paths.
-struct GroupEntries {
+/// Shared entries force state for waiters and the flusher thread.
+struct EntriesShared {
     force: Mutex<EntriesForceState>,
     cv: Condvar,
     batch: EntriesBatch,
 }
 
+/// Group `sync_all` over dirty `entries.bin` (+ sibling `index.bin`) via a dedicated flusher.
+struct GroupEntries {
+    inner: Arc<EntriesShared>,
+    flusher: Option<JoinHandle<()>>,
+}
+
 impl GroupEntries {
     fn new(batch: EntriesBatch) -> Result<Self> {
         let batch = batch.validated()?;
-        Ok(Self {
+        let inner = Arc::new(EntriesShared {
             force: Mutex::new(EntriesForceState {
                 dirty: HashSet::new(),
                 next_ticket: 0,
                 forced_ticket: 0,
                 waiters: 0,
-                flushing: false,
+                kick: false,
+                shutdown: false,
                 last_err: None,
                 #[cfg(test)]
                 force_count: 0,
             }),
             cv: Condvar::new(),
             batch,
+        });
+        let worker = Arc::clone(&inner);
+        let flusher = thread::Builder::new()
+            .name("ol-entries-flush".into())
+            .spawn(move || worker.flush_loop())
+            .map_err(Error::Io)?;
+        Ok(Self {
+            inner,
+            flusher: Some(flusher),
         })
     }
 
-    /// Register `path` as dirty and block until a force covers this waiter's ticket.
+    /// Register `path` as dirty and block until the flusher covers this waiter's ticket.
     fn force_path(&self, path: &Path) -> Result<()> {
         let ticket = {
-            let mut st = self.force.lock().expect("entries force");
+            let mut st = self.inner.force.lock().expect("entries force");
             st.dirty.insert(path.to_path_buf());
             st.next_ticket += 1;
             let ticket = st.next_ticket;
             st.waiters += 1;
             st.last_err = None;
-            if st.waiters >= self.batch.max_records {
-                self.cv.notify_all();
-            }
+            self.inner.cv.notify_all();
             ticket
         };
 
-        let mut st = self.force.lock().expect("entries force");
+        let mut st = self.inner.force.lock().expect("entries force");
         loop {
             if let Some(msg) = st.last_err.clone() {
                 st.waiters = st.waiters.saturating_sub(1);
@@ -484,32 +568,104 @@ impl GroupEntries {
                 st.waiters = st.waiters.saturating_sub(1);
                 return Ok(());
             }
-            if st.flushing {
-                st = self.cv.wait(st).expect("entries cv");
-                continue;
+            st = self.inner.cv.wait(st).expect("entries cv");
+        }
+    }
+
+    /// Kick the flusher and wait until dirty paths are durable (graceful shutdown).
+    fn force_all(&self) -> Result<()> {
+        let mut st = self.inner.force.lock().expect("entries force");
+        if st.dirty.is_empty() && st.forced_ticket >= st.next_ticket {
+            return Ok(());
+        }
+        st.kick = true;
+        self.inner.cv.notify_all();
+        let target = st.next_ticket;
+        loop {
+            if let Some(msg) = st.last_err.clone() {
+                return Err(Error::Io(std::io::Error::other(msg)));
             }
-            st.flushing = true;
-            st = wait_batch_window(
-                st,
-                &self.cv,
-                self.batch.max_delay,
-                self.batch.max_records,
-                |s| s.waiters,
-                |s| s.forced_ticket >= ticket || s.last_err.is_some(),
-            );
-            if st.forced_ticket >= ticket || st.last_err.is_some() {
-                st.flushing = false;
-                self.cv.notify_all();
-                continue;
+            if st.forced_ticket >= target && st.dirty.is_empty() {
+                return Ok(());
             }
-            let paths: Vec<PathBuf> = st.dirty.drain().collect();
-            let sync_to = st.next_ticket;
-            drop(st);
+            st = self.inner.cv.wait(st).expect("entries cv");
+        }
+    }
+
+    #[cfg(test)]
+    fn force_count(&self) -> u64 {
+        self.inner.force.lock().expect("entries force").force_count
+    }
+}
+
+impl Drop for GroupEntries {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.force.lock().expect("entries force");
+            st.shutdown = true;
+            st.kick = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.flusher.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl EntriesShared {
+    /// Dedicated flusher: coalesce up to delay / max_records after dirty paths appear.
+    fn flush_loop(&self) {
+        loop {
+            let (paths, sync_to) = {
+                let mut st = self.force.lock().expect("entries force");
+                loop {
+                    if st.shutdown && st.dirty.is_empty() && st.forced_ticket >= st.next_ticket {
+                        return;
+                    }
+                    if !st.dirty.is_empty() {
+                        break;
+                    }
+                    st = self.cv.wait(st).expect("entries cv");
+                }
+
+                let kick = st.kick;
+                st.kick = false;
+                let delay = self.batch.max_delay;
+                // Coalesce from first dirty path so ordered apply after journal still batches.
+                if !kick
+                    && !delay.is_zero()
+                    && st.waiters < self.batch.max_records
+                    && !st.shutdown
+                {
+                    let deadline = Instant::now() + delay;
+                    while st.waiters < self.batch.max_records
+                        && !st.dirty.is_empty()
+                        && !st.shutdown
+                        && !st.kick
+                    {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .cv
+                            .wait_timeout(st, deadline.saturating_duration_since(now))
+                            .expect("entries cv");
+                        st = guard;
+                    }
+                    st.kick = false;
+                }
+
+                let paths: Vec<PathBuf> = st.dirty.drain().collect();
+                let sync_to = st.next_ticket;
+                (paths, sync_to)
+            };
+
             let sync_res: Result<()> = paths
                 .iter()
                 .try_for_each(|p| disk::sync_entries_and_index(p));
-            st = self.force.lock().expect("entries force");
-            st.flushing = false;
+
+            let mut st = self.force.lock().expect("entries force");
             match sync_res {
                 Ok(()) => {
                     st.forced_ticket = sync_to;
@@ -527,59 +683,6 @@ impl GroupEntries {
             self.cv.notify_all();
         }
     }
-
-    /// Best-effort final force of remaining dirty entry files (graceful shutdown).
-    fn force_all(&self) -> Result<()> {
-        let paths = {
-            let mut st = self.force.lock().expect("entries force");
-            if st.dirty.is_empty() {
-                return Ok(());
-            }
-            st.dirty.drain().collect::<Vec<_>>()
-        };
-        for p in &paths {
-            disk::sync_entries_and_index(p)?;
-        }
-        let mut st = self.force.lock().expect("entries force");
-        st.forced_ticket = st.next_ticket;
-        #[cfg(test)]
-        {
-            st.force_count += 1;
-        }
-        self.cv.notify_all();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn force_count(&self) -> u64 {
-        self.force.lock().expect("entries force").force_count
-    }
-}
-
-/// Wait up to `max_delay` or until `max_records` waiters / `done`, then return the guard.
-fn wait_batch_window<'a, T>(
-    mut st: MutexGuard<'a, T>,
-    cv: &Condvar,
-    max_delay: Duration,
-    max_records: usize,
-    waiters: impl Fn(&T) -> usize,
-    done: impl Fn(&T) -> bool,
-) -> MutexGuard<'a, T> {
-    let deadline = Instant::now() + max_delay;
-    while waiters(&st) < max_records {
-        let now = Instant::now();
-        if now >= deadline || max_delay.is_zero() {
-            break;
-        }
-        let (guard, _) = cv
-            .wait_timeout(st, deadline.saturating_duration_since(now))
-            .expect("batch cv");
-        st = guard;
-        if done(&st) {
-            break;
-        }
-    }
-    st
 }
 
 /// How to materialize one entry after releasing the state lock.
@@ -927,14 +1030,11 @@ impl LocalBookie {
     fn mutate(&self, rec: Rec) -> Result<()> {
         {
             let mut state = self.state.lock().expect("state");
-            if let Rec::Add {
-                ledger_id,
-                entry_id,
-                ..
-            } = &rec
-            {
+            
+            if let Rec::Add { ledger_id,entry_id, ..} = &rec {
                 Self::hydrate_entry(&self.root, &mut state, *ledger_id, *entry_id)?;
             }
+
             if !state.prepare(&rec)? {
                 return Ok(());
             }
@@ -1338,6 +1438,33 @@ mod tests {
         fs::write(dir.path().join("journal").join("checkpoint"), 0u64.to_le_bytes()).unwrap();
         let b = open_sync(dir.path(), id);
         assert!(matches!(b.read_entries(3, 0, 1), Err(Error::NotFound(3))));
+    }
+
+    #[test]
+    fn zero_batch_delay_forces_promptly() {
+        let dir = tempdir().unwrap();
+        // Dedicated flushers with max_delay=0 must not introduce an artificial wait.
+        let journal = JournalBatch {
+            max_delay: Duration::ZERO,
+            max_records: 64,
+            max_segment_bytes: 0,
+        };
+        let entries = EntriesBatch {
+            max_delay: Duration::ZERO,
+            max_records: 64,
+        };
+        let b = LocalBookie::open_with_batch(dir.path(), "b0", journal, entries).unwrap();
+        let key = b"k";
+        b.create_ledger(1, key).unwrap();
+        let t0 = Instant::now();
+        b.add_entry(1, 0, -1, Bytes::from_static(b"solo"), key)
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "max_delay=0 must force promptly: {elapsed:?}"
+        );
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"solo");
     }
 
     #[test]

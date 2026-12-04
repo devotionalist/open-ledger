@@ -52,11 +52,11 @@ struct Args {
     #[arg(long, default_value_t = 25)]
     shutdown_grace_secs: u64,
 
-    /// Journal group-commit: max delay before force (milliseconds). `0` = no time wait.
+    /// Journal flusher: max coalesce delay after work appears (ms). `0` = force ASAP.
     #[arg(long, default_value_t = 5)]
     journal_batch_ms: u64,
 
-    /// Journal group-commit: force when at least this many waiters are pending.
+    /// Journal flusher: force when at least this many waiters are pending.
     #[arg(long, default_value_t = 64)]
     journal_batch_max: usize,
 
@@ -65,11 +65,11 @@ struct Args {
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     journal_max_segment_bytes: u64,
 
-    /// Entries (`entries.bin`) group-commit: max delay before force (milliseconds).
+    /// Entries flusher: max coalesce delay after work appears (ms). `0` = force ASAP.
     #[arg(long, default_value_t = 5)]
     entries_batch_ms: u64,
 
-    /// Entries group-commit: force when at least this many waiters are pending.
+    /// Entries flusher: force when at least this many waiters are pending.
     #[arg(long, default_value_t = 64)]
     entries_batch_max: usize,
 

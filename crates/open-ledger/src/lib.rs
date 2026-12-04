@@ -4,8 +4,9 @@
 //! Topic / subscription / ownership live in open-message Metadata + Broker.
 //!
 //! Hard rule: an entry must be durable on Journal (WAL) and local `entries.bin`
-//! before Append returns success (Receipt / LAC path in the broker). Both use
-//! independent group-commit batching; every ack still waits for covering forces.
+//! before Append returns success (Receipt / LAC path in the broker). Journal and
+//! entries each use a dedicated flusher thread for group commit. Prefer
+//! [`PipelineWriter`] so one client can fill batches.
 
 #![deny(missing_docs)]
 
