@@ -13,7 +13,8 @@
 //! write path.
 //!
 //! Hot appends keep open FDs in [`LedgerFdCache`] and force with `sync_data`
-//! (`fdatasync`); parent directories are synced once per force batch.
+//! (`fdatasync`, Linux io_uring batch when available); parent directories are
+//! synced once per force batch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -160,6 +161,9 @@ impl LedgerFdCache {
     }
 
     /// `sync_data` every path's entries+index; parent dirs once per unique dir.
+    ///
+    /// On Linux each ledger's entries+index pair is submitted as one io_uring
+    /// fdatasync batch when the ring is available.
     pub(crate) fn sync_entries_batch(&self, entries_paths: &[PathBuf]) -> Result<()> {
         let mut parents = HashSet::new();
         let mut fallback = Vec::new();
@@ -167,8 +171,7 @@ impl LedgerFdCache {
             let ledger_id = ledger_id_from_entries_path(path)?;
             let mut g = self.shard(ledger_id).lock().expect("ledger fd cache");
             if let Some(fds) = g.get_mut(&ledger_id) {
-                fds.entries.sync_data()?;
-                fds.index.sync_data()?;
+                crate::durable_io::sync_data_many(&mut [&mut fds.entries, &mut fds.index])?;
                 parents.insert(fds.dir.clone());
             } else {
                 fallback.push(path.clone());

@@ -24,11 +24,11 @@ openledgerd BookieService (tonic async_trait)
 
 ## 服务端（`openledgerd`）
 
-- 实现：`crates/openledgerd/src/grpc.rs` — 变更 RPC 经 `react_write` 投递写 [`WorkPool`](../../crates/openledgerd/src/work_pool.rs)；`ReadEntry` / `ReadEntries` 经 `react_read` 走独立读池，避免 journal 等待饿死读。两池均用 `crossbeam_channel`（取任务不共享 `Mutex`）。大小：`--work-pool-write-size` / `--work-pool-read-size`（`0` = 自动 `2×CPU`，最少 4；`--work-pool-size` 为写池别名）。纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
+- 实现：`crates/openledgerd/src/grpc.rs` — 变更 RPC 经 `react_write`：写池 **prepare**（编码 + journal submit）→ 等待池 **等 ticket + finish**（apply/persist/ckpt）。completer 在 prepare 返回前入队，避免取消导致 journal 已耐久却未 finish。写池线程不占用 `sync_data` 窗口。`ReadEntry` / `ReadEntries` 经 `react_read` 走独立读池。池用 `crossbeam_channel`（取任务不共享 `Mutex`）。大小：`--work-pool-write-size` / `--work-pool-read-size`（`0` = 自动 `2×CPU`，最少 4；等待池与写池同尺寸；`--work-pool-size` 为写池别名）。纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+work-pool`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。
-- **Group commit**：journal 与 entries 各有独立 flusher 线程——journal 调用方等 ticket；add 路径只把 entries 标脏不等待。journal flusher **合批 append** 再一次 `sync_data`。两者攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64），约 1ms 静默则提前 flush（`0` delay = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；`BookieState` 与 entry FD 缓存按 ledger id **分片**；内存 checkpoint 仍全局有序；盘上 checkpoint / journal GC 等 entries 耐久（flush / 轮转追赶）。读路径复用缓存 FD；force 走 `sync_data`。每个耐久 RPC 等覆盖本条的 **journal** force 后再 Finish。客户端优先 `PipelineWriter` / 异步多 in-flight（`submit` 走共享线程池，`confirm` 等 Qa），才能填满合批窗口。
+- **Group commit**：journal 与 entries 各有独立 flusher 线程——journal 调用方等 ticket；add 路径只把 entries 标脏不等待。journal flusher **把合批拼成一次 write** 再耐久同步（`fdatasync`；Linux 可用 **io_uring** 链接 write+datasync）。Entries force 对每个 ledger 的 fdatasync 同样合批。两者攒到 `--journal-batch-ms` / `--entries-batch-ms`（默认 5）与 `--*-batch-max`（默认 64），约 1ms 静默则提前 flush（`0` delay = 立即 force）。apply+persist 按 **ledger FIFO**（不同 ledger 可并行）；`BookieState` 与 entry FD 缓存按 ledger id **分片**；内存 checkpoint 仍全局有序；盘上 checkpoint / journal GC 等 entries 耐久（flush / 轮转追赶）。读路径复用缓存 FD。每个耐久 RPC 等覆盖本条的 **journal** force 后再 Finish。客户端优先 `PipelineWriter` 和/或 traffic `--writers=N`，让并发 prepare 填满合批（`submit` 走共享线程池，`confirm` 等 Qa）。Go DialBookie 每 bookie 一条 HTTP/2 连接（keepalive + 1MiB window）；openledgerd 对齐 window/keepalive。Add 的 journal 帧用共享 `Bytes` 挂 payload（编码缓冲不再拷贝 payload）。O_DIRECT 为后续项（对齐 bounce + 填充）。
 
 ## Go 客户端（`open-ledger-client-go`）
 

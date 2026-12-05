@@ -26,8 +26,8 @@ A single bookie does not know the ensemble. When `E > Qw`, local entry ids have 
 |---|---|
 | `crates/open-ledger` | `Bookie`, `LocalBookie`, `MemoryBookie`, in-process quorum client, Oxia key layout |
 | `crates/open-ledger-oxia` | `OxiaMetaStore`, registry, election, Auditor, ReplicationWorker ([oxia-client](https://github.com/oxia-db/oxia-client-rust)) |
-| `crates/openledgerd` | Bookie process: local directory + **Callback** gRPC `:3181` (dedicated WorkPool) |
-| Threading | [async-threading.md](./async-threading.md) — receive → WorkPool → Finish |
+| `crates/openledgerd` | Bookie process: local directory + **Callback** gRPC `:3181` (write/read WorkPools; journal wait off-pool) |
+| Threading | [async-threading.md](./async-threading.md) — receive → prepare → ticket wait → finish |
 | `crates/openledger-autorecovery` | AutoRecovery sidecar colocated with the bookie |
 | External clients | [open-ledger-client-go](https://github.com/devotionalist/open-ledger-client-go), [rust](https://github.com/devotionalist/open-ledger-client-rust), [java](https://github.com/devotionalist/open-ledger-client-java), [ts](https://github.com/devotionalist/open-ledger-client-ts) — same quorum / recover / PipelineWriter semantics |
 

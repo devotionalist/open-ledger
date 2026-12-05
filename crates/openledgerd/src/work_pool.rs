@@ -68,4 +68,17 @@ impl WorkPool {
             .map_err(|_| "work pool closed".to_string())?;
         orx.await.map_err(|_| "work pool worker dropped".to_string())
     }
+
+    /// Enqueue `f` without awaiting (fire-and-forget from another worker).
+    ///
+    /// If the pool is already closed, runs `f` inline so callers that must
+    /// complete journal wait+finish cannot drop the work.
+    pub fn spawn<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Err(err) = self.tx.send(Box::new(f)) {
+            err.0();
+        }
+    }
 }

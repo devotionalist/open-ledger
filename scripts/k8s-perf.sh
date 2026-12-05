@@ -32,9 +32,9 @@ wait_sts() {
 run_payload() {
   local label=$1
   local payload=${2:-64}
-  local extra_env=${3:-}
+  local extra_args=${3:-}
   TRAFFIC_LOG="$ROOT/target/traffic-p-${label}.log"
-  log "=== ${label} payload=${payload} duration=${PERF_DURATION} ==="
+  log "=== ${label} payload=${payload} extra=${extra_args:-none} duration=${PERF_DURATION} ==="
   k8s_traffic_stop
   # Rebuild start with payload if traffic binary supports --payload; else default 64B.
   local i port
@@ -53,7 +53,7 @@ run_payload() {
   id_csv=$(IFS=,; echo "${ids[*]}")
   : >"$TRAFFIC_LOG"
   # shellcheck disable=SC2086
-  env $extra_env "$TRAFFIC_BIN" \
+  "$TRAFFIC_BIN" \
     --addrs="$addr_csv" \
     --ids="$id_csv" \
     --e="$BOOKIE_COUNT" --qw=3 --qa=2 \
@@ -61,6 +61,7 @@ run_payload() {
     --report=2s \
     --retry=300ms \
     $( [[ "$payload" != "64" ]] && echo "--payload=${payload}" || true ) \
+    $extra_args \
     >"$TRAFFIC_LOG" 2>&1 &
   K8S_TRAFFIC_PID=$!
   if ! k8s_traffic_wait_live; then
@@ -124,6 +125,10 @@ fi
 # P04: batch knobs are image defaults (5ms/64); record a second steady run as control
 log "=== P04 steady control (image batch defaults) ==="
 run_payload P04 64
+
+# P05: multi-writer fill (journal group commit)
+log "=== P05 multi-writer pipeline (writers=8 inflight=8) ==="
+run_payload P05 64 "--pipeline --writers=8 --inflight=8"
 
 log "=== perf results ==="
 cat "$RESULTS" || true

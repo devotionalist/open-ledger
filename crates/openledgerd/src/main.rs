@@ -174,22 +174,34 @@ async fn main() -> open_ledger::Result<()> {
     let write_pool_size = WorkPool::resolve_size(args.work_pool_write_size);
     let read_pool_size = WorkPool::resolve_size(args.work_pool_read_size);
     let write_pool = WorkPool::new("bookie-write", write_pool_size);
+    // Same size as write: held across journal sync_data while write pool keeps preparing.
+    let wait_pool = WorkPool::new("bookie-wait", write_pool_size);
     let read_pool = WorkPool::new("bookie-read", read_pool_size);
 
     info!(
         %args.listen,
         model = "callback/async-reaction+work-pool",
         work_pool_write_size = write_pool_size,
+        work_pool_wait_size = write_pool_size,
         work_pool_read_size = read_pool_size,
         shutdown_grace_secs = args.shutdown_grace_secs,
         "serving bookie gRPC"
     );
 
+    // HTTP/2: large windows + keepalive so one client conn can multiplex many
+    // in-flight AddEntry / ReadEntry streams (matches Go DialBookie defaults).
     let serve = Server::builder()
+        .concurrency_limit_per_connection(1024)
+        .initial_connection_window_size(1 << 20)
+        .initial_stream_window_size(1 << 20)
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .http2_adaptive_window(Some(true))
         .add_service(BookieServer::new(BookieService::new(
             Arc::clone(&bookie),
             Arc::clone(&metrics),
             Arc::clone(&write_pool),
+            Arc::clone(&wait_pool),
             Arc::clone(&read_pool),
         )))
         .serve_with_shutdown(args.listen, async move {

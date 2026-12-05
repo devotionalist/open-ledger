@@ -13,6 +13,7 @@
 mod client;
 mod disk;
 mod distribution;
+mod durable_io;
 mod error;
 mod journal;
 pub mod keys;
@@ -31,7 +32,10 @@ pub use client::{
 };
 pub use distribution::{fragment_for, write_quorum_covered, write_set};
 pub use error::{Error, Result};
-pub use local::{AdminSnapshot, EntriesBatch, JournalBatch, LedgerSummary, LocalBookie};
+pub use local::{
+    AdminSnapshot, EntriesBatch, JournalBatch, JournalTicket, LedgerSummary, LocalBookie,
+    PendingMutation,
+};
 pub use memory::MemoryBookie;
 pub use meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
 pub use orphan::{mark_orphan, reap_orphans, DEFAULT_ORPHAN_GRACE_MS};

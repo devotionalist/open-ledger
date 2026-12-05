@@ -176,6 +176,11 @@ async fn connect_channel(addr: &str) -> Result<Channel> {
     Channel::from_shared(addr.to_string())
         .map_err(|e| Error::InvalidArgument(format!("bookie addr: {e}")))?
         .timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
+        .initial_connection_window_size(1 << 20)
+        .initial_stream_window_size(1 << 20)
         .connect()
         .await
         .map_err(|e| Error::InvalidArgument(format!("dial bookie: {e}")))

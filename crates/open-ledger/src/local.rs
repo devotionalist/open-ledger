@@ -1,17 +1,19 @@
 //! Local directory Bookie: OLJ1 journal (group commit) + checkpoint + ledger dirs.
 //!
 //! Durability pipeline (design §5):
-//! `prepare` → journal append + **group** `sync_all` → ordered `apply` + write →
-//! schedule entries **group** `sync_all` (adds, do not block ack) → ordered memory
+//! `prepare` → journal **submit** + group `sync_data` → ordered `apply` + write →
+//! schedule entries **group** `sync_data` (adds, do not block ack) → ordered memory
 //! checkpoint → journal segment GC (disk checkpoint / GC only after entries are durable).
 //! Ack returns after the journal force covers the record; entries/index durability is
 //! async (journal is the WAL). Segments (`journal-{start}.log`) roll at
 //! [`JournalBatch::max_segment_bytes`]; fully checkpointed sealed segments are deleted.
 //!
-//! Journal and entries group commit each use a **dedicated flusher thread**. Journal
-//! callers wait on a ticket; add paths only mark entries dirty and return. Prefer
-//! [`crate::PipelineWriter`] / async clients so one writer fills the journal batch;
-//! set `max_delay` to `0` for minimum serial latency.
+//! Journal submit ([`GroupJournal::append_submit`] / [`JournalTicket`]) is separate from
+//! waiting so gRPC write workers need not hold a pool thread during `sync_data`.
+//! Sync APIs still [`JournalTicket::wait`] before apply. The journal flusher coalesces
+//! a batch into one write + durable sync (Linux: io_uring linked WRITE+FSYNC DATASYNC).
+//! Prefer [`crate::PipelineWriter`] / multi-writer clients so one bookie fills the
+//! journal batch; `max_delay=0` for minimum serial latency.
 //!
 //! Layout:
 //! ```text
@@ -27,8 +29,7 @@
 //! After a durable add, LocalBookie keeps index offsets and drops payloads from
 //! RAM; [`Self::read_entry`] seeks via `index.bin` / stored offset.
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,11 +45,6 @@ const RECENT_PAYLOAD_CAP: usize = 256;
 
 /// Disk checkpoint is rewritten after this many durable journal bytes (or on flush).
 const CKPT_WRITE_BYTES: u64 = 1024 * 1024;
-
-thread_local! {
-    /// Reused journal encode buffer (avoids per-mutate allocation).
-    static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-}
 
 use bytes::Bytes;
 
@@ -144,21 +140,89 @@ impl EntriesBatch {
 
 /// One journal record waiting for batched write + covering `sync_data`.
 struct JournalAppendReq {
-    bytes: Vec<u8>,
+    /// OLJ1 prefix (through payload length) or full frame.
+    prefix: Bytes,
+    /// Add payload kept by refcount; written right after [`Self::prefix`].
+    payload: Option<Bytes>,
     /// Set by the flusher after write + sync (`Ok(end_off)` or error message).
     outcome: Mutex<Option<std::result::Result<u64, String>>>,
     cv: Condvar,
+}
+
+impl JournalAppendReq {
+    fn byte_len(&self) -> usize {
+        self.prefix.len() + self.payload.as_ref().map(|p| p.len()).unwrap_or(0)
+    }
+
+    fn append_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.prefix);
+        if let Some(p) = &self.payload {
+            out.extend_from_slice(p);
+        }
+    }
+}
+
+/// Ticket for a journal record already queued for group commit.
+///
+/// Call [`Self::wait`] (or drop, which waits) to learn the durable end offset.
+/// gRPC paths wait off the write WorkPool so workers stay free during `sync_data`.
+pub struct JournalTicket {
+    req: Arc<JournalAppendReq>,
+    journal: Arc<JournalShared>,
+    waited: bool,
+}
+
+impl JournalTicket {
+    /// Block until the flusher's write + `sync_data` cover this record.
+    pub fn wait(mut self) -> Result<u64> {
+        self.wait_inner()
+    }
+
+    fn wait_inner(&mut self) -> Result<u64> {
+        if self.waited {
+            return Err(Error::Io(std::io::Error::other(
+                "journal ticket already waited",
+            )));
+        }
+        let mut outcome = self.req.outcome.lock().expect("append outcome");
+        while outcome.is_none() {
+            outcome = self.req.cv.wait(outcome).expect("append cv");
+        }
+        // Take the outcome so a later Drop (after `waited`) never re-blocks.
+        let res = outcome.take().expect("append outcome set");
+        drop(outcome);
+        {
+            let mut st = self.journal.force.lock().expect("journal force");
+            st.waiters = st.waiters.saturating_sub(1);
+        }
+        self.waited = true;
+        res.map_err(|msg| Error::Io(std::io::Error::other(msg)))
+    }
+}
+
+impl Drop for JournalTicket {
+    fn drop(&mut self) {
+        if !self.waited {
+            let _ = self.wait_inner();
+        }
+    }
+}
+
+/// Journal enqueued; call [`JournalTicket::wait`] then [`LocalBookie::finish_mutation`].
+pub struct PendingMutation {
+    rec: Rec,
+    rec_len: u64,
 }
 
 /// Shared force state for journal group commit (offsets are **global** across segments).
 struct JournalForceState {
     /// Global byte end of all journal data.
     written_off: u64,
-    /// Highest global offset known durable after `sync_all`.
+    /// Highest global offset known durable after `sync_data`.
     forced_off: u64,
     /// Global start offset of the active segment file.
     active_start: u64,
-    /// Waiters blocked in [`GroupJournal::append_force`].
+    /// Outstanding [`JournalTicket`]s not yet waited (batch-size accounting).
     waiters: usize,
     /// Records queued for the flusher to write then force.
     pending: VecDeque<Arc<JournalAppendReq>>,
@@ -336,10 +400,11 @@ impl GroupJournal {
         })
     }
 
-    /// Enqueue `bytes` for batched write; block until flusher write + `sync_data` cover it.
-    fn append_force(&self, bytes: &[u8]) -> Result<u64> {
+    /// Enqueue an encoded frame; return a ticket (does not wait for `sync_data`).
+    fn append_submit(&self, encoded: journal::EncodedRecord) -> JournalTicket {
         let req = Arc::new(JournalAppendReq {
-            bytes: bytes.to_vec(),
+            prefix: encoded.prefix,
+            payload: encoded.payload,
             outcome: Mutex::new(None),
             cv: Condvar::new(),
         });
@@ -350,17 +415,11 @@ impl GroupJournal {
             st.last_err = None;
             self.inner.cv.notify_all();
         }
-
-        let mut outcome = req.outcome.lock().expect("append outcome");
-        while outcome.is_none() {
-            outcome = req.cv.wait(outcome).expect("append cv");
+        JournalTicket {
+            req,
+            journal: Arc::clone(&self.inner),
+            waited: false,
         }
-        let res = outcome.take().expect("append outcome set");
-        {
-            let mut st = self.inner.force.lock().expect("journal force");
-            st.waiters = st.waiters.saturating_sub(1);
-        }
-        res.map_err(|msg| Error::Io(std::io::Error::other(msg)))
     }
 
     /// Kick the flusher and wait until durable catch-up (graceful shutdown).
@@ -490,12 +549,14 @@ impl JournalShared {
                     st = self.cv.wait(st).expect("journal cv");
                 }
 
+                // Cap on `pending.len()` (not outstanding tickets): waiters stay elevated
+                // until ticket.wait, which would otherwise force thin batches mid-sync.
                 st = coalesce_group_commit(
                     &self.cv,
                     st,
                     self.batch.max_delay,
                     self.batch.max_records,
-                    |s| s.waiters,
+                    |s| s.pending.len(),
                     |s| !s.pending.is_empty(),
                     |s| s.pending.len(),
                 );
@@ -505,27 +566,19 @@ impl JournalShared {
                 (batch, waiters)
             };
 
-            // Lock order: file then force (same as rotate).
-            let write_res = self.write_pending_batch(&batch);
-            let sync_res = match &write_res {
-                Ok(_) => self
-                    .file
-                    .lock()
-                    .expect("journal file")
-                    .sync_data()
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.clone()),
-            };
+            // Lock order: file then force (same as rotate). Coalesced write +
+            // durable sync (Linux: io_uring linked WRITE+FSYNC DATASYNC).
+            let force_res = self.write_and_force_batch(&batch);
 
             let mut st = self.force.lock().expect("journal force");
-            match (write_res, sync_res) {
-                (Ok(ends), Ok(())) => {
+            match force_res {
+                Ok(ends) => {
                     st.forced_off = st.written_off.max(st.forced_off);
                     self.force_total.fetch_add(1, Ordering::Relaxed);
                     self.force_waiters_sum.fetch_add(waiters, Ordering::Relaxed);
                     finish_append_batch(batch, Ok(ends));
                 }
-                (Err(e), _) | (Ok(_), Err(e)) => {
+                Err(e) => {
                     st.last_err = Some(e.clone());
                     finish_append_batch(batch, Err(e));
                 }
@@ -534,27 +587,46 @@ impl JournalShared {
         }
     }
 
-    /// Write queued records under file→force lock order; returns each record's global end offset.
-    fn write_pending_batch(
+    /// Coalesce queued records into segment-local buffers; one durable write per
+    /// active segment (rotate syncs the sealed file). Returns each record's global end.
+    ///
+    /// Holds [`JournalForceState`] only while assigning offsets / rotating metadata —
+    /// not across `write`+`fdatasync` — so `append_submit` cannot stall behind a hung
+    /// durable I/O (virtiofs io_uring) and fill the write WorkPool until OOM.
+    fn write_and_force_batch(
         &self,
         batch: &[Arc<JournalAppendReq>],
     ) -> std::result::Result<Vec<u64>, String> {
         let mut f = self.file.lock().expect("journal file");
-        let mut st = self.force.lock().expect("journal force");
         let mut ends = Vec::with_capacity(batch.len());
-        for req in batch {
-            if self.batch.max_segment_bytes > 0 {
-                let local = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-                if local >= self.batch.max_segment_bytes {
-                    Self::rotate_locked(&mut f, &mut st, &self.dir).map_err(|e| e.to_string())?;
+        let mut chunk = Vec::new();
+        {
+            let mut st = self.force.lock().expect("journal force");
+            for req in batch {
+                if self.batch.max_segment_bytes > 0 {
+                    let local = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+                    let pending = local + chunk.len() as u64;
+                    if pending >= self.batch.max_segment_bytes {
+                        // Write without an extra sync: rotate_locked sync_all's the sealed FD.
+                        if !chunk.is_empty() {
+                            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+                            f.write_all(&chunk).map_err(|e| e.to_string())?;
+                            chunk.clear();
+                        }
+                        Self::rotate_locked(&mut f, &mut st, &self.dir).map_err(|e| e.to_string())?;
+                    }
                 }
+                let local_end = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?
+                    + chunk.len() as u64
+                    + req.byte_len() as u64;
+                req.append_to(&mut chunk);
+                let end = st.active_start + local_end;
+                st.written_off = end;
+                ends.push(end);
             }
-            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-            f.write_all(&req.bytes).map_err(|e| e.to_string())?;
-            let local_end = f.stream_position().map_err(|e| e.to_string())?;
-            let end = st.active_start + local_end;
-            st.written_off = end;
-            ends.push(end);
+        }
+        if !chunk.is_empty() {
+            crate::durable_io::write_all_and_sync_data(&mut f, &chunk).map_err(|e| e.to_string())?;
         }
         Ok(ends)
     }
@@ -949,6 +1021,12 @@ impl LedgerApplyGate {
     }
 }
 
+/// One mutation waiting for the global ordered checkpoint phase.
+struct DeferredCkpt {
+    end_off: u64,
+    needs_entries: bool,
+}
+
 /// Global checkpoint cursor + coalesced disk writes.
 struct CheckpointState {
     /// Next journal offset that may run the checkpoint phase.
@@ -957,6 +1035,12 @@ struct CheckpointState {
     disk: u64,
     /// How many times the checkpoint file was rewritten.
     write_count: u64,
+    /// Finishes that arrived before their turn (`start_off` → work).
+    ///
+    /// Drain without parking wait-pool threads: a journal force batch wakes many
+    /// tickets at once, and blocking on `next_off` FIFO would deadlock when all
+    /// workers hold later offsets while earlier ones sit queued.
+    deferred: BTreeMap<u64, DeferredCkpt>,
 }
 
 impl CheckpointState {
@@ -967,19 +1051,22 @@ impl CheckpointState {
         self.write_count += 1;
         Ok(())
     }
-}
 
-/// Block until this journal offset owns the ordered checkpoint phase.
-fn wait_ckpt_turn<'a>(
-    lock: &'a Mutex<CheckpointState>,
-    cv: &Condvar,
-    start_off: u64,
-) -> MutexGuard<'a, CheckpointState> {
-    let mut g = lock.lock().expect("ckpt");
-    while g.next_off != start_off {
-        g = cv.wait(g).expect("ckpt cv");
+    /// Record this finish and advance `next_off` through any consecutive deferred work.
+    fn advance(&mut self, root: &Path, start_off: u64, end_off: u64, needs_entries: bool) -> Result<()> {
+        if self.deferred.insert(start_off, DeferredCkpt { end_off, needs_entries }).is_some() {
+            return Err(Error::Codec(format!(
+                "duplicate checkpoint finish at journal offset {start_off}"
+            )));
+        }
+        while let Some(work) = self.deferred.remove(&self.next_off) {
+            self.next_off = work.end_off;
+            if !work.needs_entries && work.end_off.saturating_sub(self.disk) >= CKPT_WRITE_BYTES {
+                self.write_to(root, work.end_off)?;
+            }
+        }
+        Ok(())
     }
-    g
 }
 
 /// Per-ledger row for admin / metrics snapshots.
@@ -1040,7 +1127,6 @@ pub struct LocalBookie {
     ledger_apply: LedgerApplyGate,
     /// Serialize checkpoint after data durability, in journal-offset order.
     ckpt: Arc<Mutex<CheckpointState>>,
-    ckpt_cv: Condvar,
     hydrate_total: AtomicU64,
     /// Recent payloads after durable add (idempotent retry without disk hydrate).
     recent_payloads: Mutex<VecDeque<(LedgerId, EntryId, bytes::Bytes)>>,
@@ -1119,6 +1205,7 @@ impl LocalBookie {
             next_off: tip,
             disk: tip,
             write_count: 0,
+            deferred: BTreeMap::new(),
         }));
         {
             let ckpt_hook = Arc::clone(&ckpt);
@@ -1146,7 +1233,6 @@ impl LocalBookie {
             fds,
             ledger_apply: LedgerApplyGate::new(),
             ckpt,
-            ckpt_cv: Condvar::new(),
             hydrate_total: AtomicU64::new(0),
             recent_payloads: Mutex::new(VecDeque::new()),
         })
@@ -1243,6 +1329,18 @@ impl LocalBookie {
         })
     }
 
+    /// Prepare create: enqueue journal only. `None` = idempotent no-op.
+    pub fn prepare_create_ledger(
+        &self,
+        ledger_id: LedgerId,
+        master_key: &[u8],
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::Create {
+            ledger_id,
+            master_key: master_key.to_vec(),
+        })
+    }
+
     /// Normal add. Fails when fenced.
     pub fn add_entry(
         &self,
@@ -1253,6 +1351,25 @@ impl LocalBookie {
         master_key: &[u8],
     ) -> Result<()> {
         self.mutate(Rec::Add {
+            ledger_id,
+            entry_id,
+            lac,
+            payload,
+            recovery: false,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Prepare add: enqueue journal only. `None` = idempotent no-op.
+    pub fn prepare_add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::Add {
             ledger_id,
             entry_id,
             lac,
@@ -1281,9 +1398,40 @@ impl LocalBookie {
         })
     }
 
+    /// Prepare recovery add: enqueue journal only. `None` = idempotent no-op.
+    pub fn prepare_recovery_add_entry(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+        master_key: &[u8],
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::Add {
+            ledger_id,
+            entry_id,
+            lac,
+            payload,
+            recovery: true,
+            master_key: master_key.to_vec(),
+        })
+    }
+
     /// Persist fence. Unknown ledger is created already fenced.
     pub fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         self.mutate(Rec::Fence {
+            ledger_id,
+            master_key: master_key.to_vec(),
+        })
+    }
+
+    /// Prepare fence: enqueue journal only. `None` = idempotent no-op.
+    pub fn prepare_fence_ledger(
+        &self,
+        ledger_id: LedgerId,
+        master_key: &[u8],
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::Fence {
             ledger_id,
             master_key: master_key.to_vec(),
         })
@@ -1298,9 +1446,31 @@ impl LocalBookie {
         })
     }
 
+    /// Prepare explicit LAC: enqueue journal only. `None` = idempotent no-op.
+    pub fn prepare_set_explicit_lac(
+        &self,
+        ledger_id: LedgerId,
+        lac: i64,
+        master_key: &[u8],
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::ExplicitLac {
+            ledger_id,
+            lac,
+            master_key: master_key.to_vec(),
+        })
+    }
+
     /// Drop this bookie's copy of the ledger.
     pub fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
         self.mutate(Rec::Delete { ledger_id })
+    }
+
+    /// Prepare delete: enqueue journal only.
+    pub fn prepare_delete_ledger(
+        &self,
+        ledger_id: LedgerId,
+    ) -> Result<Option<(PendingMutation, JournalTicket)>> {
+        self.mutate_prepare(Rec::Delete { ledger_id })
     }
 
     /// Read one entry (seek via index offset when payload is not in RAM).
@@ -1367,7 +1537,19 @@ impl LocalBookie {
         self.state.list_entries(ledger_id)
     }
 
+    /// Sync mutate: prepare → wait journal → finish (kept for [`Bookie`] / tests).
     fn mutate(&self, rec: Rec) -> Result<()> {
+        match self.mutate_prepare(rec)? {
+            None => Ok(()),
+            Some((pending, ticket)) => {
+                let end_off = ticket.wait()?;
+                self.finish_mutation(pending, end_off)
+            }
+        }
+    }
+
+    /// Hydrate + prepare + encode + journal submit. `None` = idempotent no-op.
+    fn mutate_prepare(&self, rec: Rec) -> Result<Option<(PendingMutation, JournalTicket)>> {
         if let Rec::Add {
             ledger_id,
             entry_id,
@@ -1377,17 +1559,21 @@ impl LocalBookie {
             self.hydrate_for_prepare(*ledger_id, *entry_id)?;
         }
         if !self.state.prepare(&rec)? {
-            return Ok(());
+            return Ok(None);
         }
 
-        let (end_off, start_off) = ENCODE_BUF.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            journal::encode_to(&rec, &mut buf)?;
-            let rec_len = buf.len() as u64;
-            let end_off = self.journal.append_force(&buf)?;
-            Ok::<_, Error>((end_off, end_off - rec_len))
-        })?;
+        let encoded = journal::encode_record(&rec)?;
+        let rec_len = encoded.len() as u64;
+        let ticket = self.journal.append_submit(encoded);
+        Ok(Some((PendingMutation { rec, rec_len }, ticket)))
+    }
 
+    /// Apply + persist + checkpoint after [`JournalTicket::wait`] returns `end_off`.
+    pub fn finish_mutation(&self, pending: PendingMutation, end_off: u64) -> Result<()> {
+        let start_off = end_off
+            .checked_sub(pending.rec_len)
+            .ok_or_else(|| Error::Codec("journal end_off shorter than record".into()))?;
+        let rec = pending.rec;
         let ledger_id = rec.ledger_id();
 
         // Phase 1: per-ledger FIFO apply + write (entries without fsync).
@@ -1405,23 +1591,13 @@ impl LocalBookie {
             self.entries.mark_dirty(&path);
         }
 
-        // Phase 3: global ordered memory checkpoint.
+        // Phase 3: global ordered memory checkpoint (non-blocking drain).
         // Disk rewrite for adds waits until entries are durable (rotate catch-up /
-        // flush); non-adds may coalesce here. Always advance `next_off`.
-        // `notify_all`: Condvar wakes an arbitrary waiter; only the one whose
-        // `start_off == next_off` proceeds (others re-wait).
+        // flush); non-adds may coalesce here. Always advance `next_off` through
+        // any consecutive deferred finishes so wait-pool threads never park on FIFO.
         {
-            let mut ckpt = wait_ckpt_turn(&self.ckpt, &self.ckpt_cv, start_off);
-            ckpt.next_off = end_off;
-            let ckpt_res = if !needs_entries
-                && end_off.saturating_sub(ckpt.disk) >= CKPT_WRITE_BYTES
-            {
-                ckpt.write_to(&self.root, end_off)
-            } else {
-                Ok(())
-            };
-            self.ckpt_cv.notify_all();
-            ckpt_res?;
+            let mut ckpt = self.ckpt.lock().expect("ckpt");
+            ckpt.advance(&self.root, start_off, end_off, needs_entries)?;
         }
         // GC only against the on-disk checkpoint (background). If rotation left
         // sealed segments ahead of `disk`, force entries first so GC cannot drop
@@ -1901,6 +2077,63 @@ mod tests {
         for i in 0..n {
             let got = b.read_entry(i as u64 + 1, 0).unwrap();
             assert_eq!(got.payload.as_ref(), &[i as u8]);
+        }
+    }
+
+    /// `append_submit` returns without waiting; concurrent tickets still coalesce.
+    #[test]
+    fn append_submit_coalesces_without_blocking_submit() {
+        let dir = tempdir().unwrap();
+        let journal = JournalBatch {
+            max_delay: Duration::from_millis(50),
+            max_records: 64,
+            max_segment_bytes: 0,
+        };
+        let b = Arc::new(
+            LocalBookie::open_with_batch(dir.path(), "b0", journal, EntriesBatch::default())
+                .unwrap(),
+        );
+        let n = 16usize;
+        for i in 0..n {
+            let key = format!("k{i}").into_bytes();
+            b.create_ledger(i as u64 + 1, &key).unwrap();
+        }
+        let j_before = b.journal_force_count();
+        let mut pending = Vec::with_capacity(n);
+        let t_submit = Instant::now();
+        for i in 0..n {
+            let key = format!("k{i}").into_bytes();
+            let prep = b
+                .prepare_add_entry(i as u64 + 1, 0, -1, Bytes::from(vec![i as u8]), &key)
+                .unwrap()
+                .expect("add needs journal");
+            pending.push(prep);
+        }
+        // Submits must not wait for sync_data (batch window is 50ms).
+        assert!(
+            t_submit.elapsed() < Duration::from_millis(40),
+            "prepare/submit blocked too long: {:?}",
+            t_submit.elapsed()
+        );
+        let mut finishes = Vec::with_capacity(n);
+        for (pend, ticket) in pending {
+            let end = ticket.wait().unwrap();
+            finishes.push((pend, end));
+        }
+        for (pend, end) in finishes {
+            b.finish_mutation(pend, end).unwrap();
+        }
+        b.flush().unwrap();
+        let add_journal = b.journal_force_count() - j_before;
+        assert!(
+            add_journal < n as u64,
+            "expected journal coalescing via submit: add_forces={add_journal} n={n}"
+        );
+        for i in 0..n {
+            assert_eq!(
+                b.read_entry(i as u64 + 1, 0).unwrap().payload.as_ref(),
+                &[i as u8]
+            );
         }
     }
 

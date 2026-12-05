@@ -2,8 +2,11 @@
 //!
 //! A short torn tail (crash during `write`) is truncated. A bad magic on a
 //! complete header is corruption and refuses open.
+//!
+//! [`encode_record`] keeps Add payloads as a separate [`Bytes`] so the flusher
+//! can write the frame without copying payload into the encode buffer.
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::error::{Error, Result};
 use crate::state::Rec;
@@ -28,18 +31,103 @@ pub(crate) struct Scanned {
     pub torn_tail: bool,
 }
 
+/// One OLJ1 frame: contiguous prefix plus optional Add payload (refcount share).
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedRecord {
+    /// Bytes through the payload length prefix (or the full frame when no suffix).
+    pub prefix: Bytes,
+    /// Add entry payload written immediately after [`Self::prefix`].
+    pub payload: Option<Bytes>,
+}
+
+impl EncodedRecord {
+    /// Total on-wire length of this frame.
+    pub fn len(&self) -> usize {
+        self.prefix.len() + self.payload.as_ref().map(|p| p.len()).unwrap_or(0)
+    }
+
+    /// Append the full frame into `out` (one payload copy into the coalesce buffer).
+    pub fn append_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.prefix);
+        if let Some(p) = &self.payload {
+            out.extend_from_slice(p);
+        }
+    }
+}
+
 /// Encode one [`Rec`] as an `OLJ1` framed journal record into a fresh buffer.
 #[cfg(test)]
 pub(crate) fn encode(rec: &Rec) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    encode_to(rec, &mut out)?;
+    let enc = encode_record(rec)?;
+    let mut out = Vec::with_capacity(enc.len());
+    enc.append_to(&mut out);
     Ok(out)
 }
 
-/// Encode one [`Rec`] into `out` (cleared first) so callers can reuse the allocation.
-pub(crate) fn encode_to(rec: &Rec, out: &mut Vec<u8>) -> Result<()> {
-    out.clear();
-    // Body is built after an 8-byte header reservation so we can fill length in place.
+/// Encode `rec` without copying Add payloads into the prefix buffer.
+pub(crate) fn encode_record(rec: &Rec) -> Result<EncodedRecord> {
+    match rec {
+        Rec::Add {
+            ledger_id,
+            entry_id,
+            lac,
+            payload,
+            recovery,
+            master_key,
+        } => encode_add(
+            *ledger_id,
+            *entry_id,
+            *lac,
+            payload.clone(),
+            *recovery,
+            master_key,
+        ),
+        other => {
+            let mut out = BytesMut::new();
+            encode_non_add(other, &mut out)?;
+            Ok(EncodedRecord {
+                prefix: out.freeze(),
+                payload: None,
+            })
+        }
+    }
+}
+
+fn encode_add(
+    ledger_id: LedgerId,
+    entry_id: u64,
+    lac: i64,
+    payload: Bytes,
+    recovery: bool,
+    master_key: &[u8],
+) -> Result<EncodedRecord> {
+    let mut prefix = BytesMut::new();
+    prefix.extend_from_slice(&MAGIC);
+    prefix.extend_from_slice(&0u32.to_le_bytes());
+    let body_start = prefix.len();
+    prefix.extend_from_slice(&[TAG_ADD, u8::from(recovery)]);
+    put_u64(&mut prefix, ledger_id);
+    put_u64(&mut prefix, entry_id);
+    put_i64(&mut prefix, lac);
+    put_bytes(&mut prefix, master_key)?;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| Error::InvalidArgument("field exceeds u32 length".into()))?;
+    prefix.extend_from_slice(&payload_len.to_le_bytes());
+    // body = prefix[body_start..] + payload
+    let body_len = (prefix.len() - body_start)
+        .checked_add(payload.len())
+        .ok_or_else(|| Error::InvalidArgument("journal record too large".into()))?;
+    if body_len > MAX_BODY as usize {
+        return Err(Error::InvalidArgument("journal record too large".into()));
+    }
+    prefix[4..8].copy_from_slice(&(body_len as u32).to_le_bytes());
+    Ok(EncodedRecord {
+        prefix: prefix.freeze(),
+        payload: Some(payload),
+    })
+}
+
+fn encode_non_add(rec: &Rec, out: &mut BytesMut) -> Result<()> {
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&0u32.to_le_bytes());
     let body_start = out.len();
@@ -48,31 +136,16 @@ pub(crate) fn encode_to(rec: &Rec, out: &mut Vec<u8>) -> Result<()> {
             ledger_id,
             master_key,
         } => {
-            out.push(TAG_CREATE);
+            out.extend_from_slice(&[TAG_CREATE]);
             put_u64(out, *ledger_id);
             put_bytes(out, master_key)?;
         }
-        Rec::Add {
-            ledger_id,
-            entry_id,
-            lac,
-            payload,
-            recovery,
-            master_key,
-        } => {
-            out.push(TAG_ADD);
-            out.push(u8::from(*recovery));
-            put_u64(out, *ledger_id);
-            put_u64(out, *entry_id);
-            put_i64(out, *lac);
-            put_bytes(out, master_key)?;
-            put_bytes(out, payload)?;
-        }
+        Rec::Add { .. } => unreachable!("Add uses encode_add"),
         Rec::Fence {
             ledger_id,
             master_key,
         } => {
-            out.push(TAG_FENCE);
+            out.extend_from_slice(&[TAG_FENCE]);
             put_u64(out, *ledger_id);
             put_bytes(out, master_key)?;
         }
@@ -81,13 +154,13 @@ pub(crate) fn encode_to(rec: &Rec, out: &mut Vec<u8>) -> Result<()> {
             lac,
             master_key,
         } => {
-            out.push(TAG_LAC);
+            out.extend_from_slice(&[TAG_LAC]);
             put_u64(out, *ledger_id);
             put_i64(out, *lac);
             put_bytes(out, master_key)?;
         }
         Rec::Delete { ledger_id } => {
-            out.push(TAG_DELETE);
+            out.extend_from_slice(&[TAG_DELETE]);
             put_u64(out, *ledger_id);
         }
     }
@@ -224,15 +297,15 @@ impl Reader<'_> {
     }
 }
 
-fn put_u64(buf: &mut Vec<u8>, v: u64) {
+fn put_u64(buf: &mut BytesMut, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_i64(buf: &mut Vec<u8>, v: i64) {
+fn put_i64(buf: &mut BytesMut, v: i64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+fn put_bytes(buf: &mut BytesMut, bytes: &[u8]) -> Result<()> {
     let n = u32::try_from(bytes.len())
         .map_err(|_| Error::InvalidArgument("field exceeds u32 length".into()))?;
     buf.extend_from_slice(&n.to_le_bytes());
@@ -288,5 +361,24 @@ mod tests {
         for ((_, got), want) in scanned.records.iter().zip(records.iter()) {
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn add_payload_stays_shared_bytes() {
+        let payload = Bytes::from(vec![7u8; 64]);
+        let ptr = payload.as_ptr();
+        let rec = Rec::Add {
+            ledger_id: 1,
+            entry_id: 0,
+            lac: -1,
+            payload: payload.clone(),
+            recovery: false,
+            master_key: b"k".to_vec(),
+        };
+        let enc = encode_record(&rec).unwrap();
+        let suffix = enc.payload.as_ref().expect("add payload suffix");
+        assert_eq!(suffix.as_ptr(), ptr);
+        assert_eq!(suffix.len(), 64);
+        assert_eq!(enc.len(), enc.prefix.len() + 64);
     }
 }

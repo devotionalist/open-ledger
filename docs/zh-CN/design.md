@@ -156,7 +156,9 @@ Ack 在 journal force 覆盖本条后即可返回；journal 是 WAL。entries/in
 
 因已 GC 的段前缀被丢弃，wipe `ledgers/` 再只靠剩余 journal 回放，无法重建只存在于已删段中的历史；该区间以 ledger 目录为准。
 
-Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**。Journal 调用方登记并等 ticket；add 路径只把 entries 标脏，等 journal force 后返回。Journal flusher **合批 append** 再一次 `sync_data`；两者在有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**），若约 1ms 无新到达则提前 flush。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。Ack 只等覆盖本条的 **journal** force——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。
+Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**。Journal 调用方先 **submit** 再等 [`JournalTicket`](../../crates/open-ledger/src/local.rs)；gRPC 写池在 submit 与 wait 之间释放线程，便于其他 prepare 填满合批。add 路径只把 entries 标脏，等 journal force 后返回。Journal flusher **把合批拼成一次 write** 再耐久同步（`fdatasync`；Linux 上可用 **io_uring** 链接 `WRITE`+`FSYNC(DATASYNC)`）。Entries force 对每个 ledger 的 entries+index 同样合批 `fdatasync`。两者在有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**），若约 1ms 无新到达则提前 flush。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。Ack 只等覆盖本条的 **journal** force——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。traffic `--writers=N` 加大 `--journal-batch-max` 可提高 `writes_ok / journal_force`。
+
+**O_DIRECT** 暂未开启：OLJ1/OLE2 变长，直写需要扇区对齐 bounce buffer 与 replay 填充规则；等 io_uring 提交路径在 k8s 压测稳定后再做。
 
 吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry` / recoveryAdd 对 Qa **竞速结束**（够 ack 即结论）；ensemble `createLedger`、recovery fence（每个 fragment 达到 write-quorum coverage 即可提前结束）、`readLastConfirmed`、probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 

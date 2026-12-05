@@ -1133,6 +1133,7 @@ name = "open-ledger"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "io-uring",
  "serde",
  "serde_json",
  "tempfile",

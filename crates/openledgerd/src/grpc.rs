@@ -4,11 +4,12 @@
 //! C++ `ServerUnaryReactor`):
 //!
 //! 1. **Receive thread** (tonic poll / reactor): parse request, schedule work, return a future.
-//! 2. **Write pool**: journal / mutate I/O (`AddEntry`, fence, …).
-//! 3. **Read pool**: seek / range reads (`ReadEntry`, `ReadEntries`) — separate so journal
-//!    waiters cannot starve readers.
-//! 4. **Cheap path**: memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, …) run inline on the reactor.
-//! 5. **Finish**: the future completes → tonic sends the response (no sync wait on the receive path).
+//! 2. **Write pool**: journal prepare (`AddEntry`, fence, …) only.
+//! 3. **Wait pool**: journal ticket wait + `finish_mutation` (held across `sync_data`);
+//!    completer is enqueued before prepare returns so RPC cancel cannot skip finish.
+//! 4. **Read pool**: seek / range reads (`ReadEntry`, `ReadEntries`).
+//! 5. **Cheap path**: memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, …) run inline on the reactor.
+//! 6. **Finish**: the future completes → tonic sends the response (no sync wait on the receive path).
 //!
 //! Hot path must not call blocking gRPC stubs or sleep on the receive thread.
 
@@ -16,9 +17,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use open_ledger::{Error, LocalBookie};
+use open_ledger::{Error, JournalTicket, LocalBookie, PendingMutation};
 use prost::Message;
 use prost_types::Any;
+use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 use crate::metrics::Metrics;
@@ -49,21 +51,25 @@ pub struct BookieService {
     bookie: Arc<LocalBookie>,
     metrics: Arc<Metrics>,
     write_pool: Arc<WorkPool>,
+    /// Journal wait + apply/persist (sized like the write pool).
+    wait_pool: Arc<WorkPool>,
     read_pool: Arc<WorkPool>,
 }
 
 impl BookieService {
-    /// Serve RPCs; mutate vs read I/O use separate [`WorkPool`]s.
+    /// Serve RPCs; prepare / wait+finish / read use separate [`WorkPool`]s.
     pub fn new(
         bookie: Arc<LocalBookie>,
         metrics: Arc<Metrics>,
         write_pool: Arc<WorkPool>,
+        wait_pool: Arc<WorkPool>,
         read_pool: Arc<WorkPool>,
     ) -> Self {
         Self {
             bookie,
             metrics,
             write_pool,
+            wait_pool,
             read_pool,
         }
     }
@@ -89,19 +95,73 @@ impl BookieService {
         result.map_err(map_err)
     }
 
-    /// Journal / mutate path (create, add, fence, delete, …).
+    /// Journal mutate path: write-pool prepare → wait-pool wait+finish.
+    ///
+    /// Completer owns [`PendingMutation`] / [`JournalTicket`] before the prepare job
+    /// returns so RPC cancel cannot drop a durable journal record without advancing
+    /// checkpoint. Write-pool threads stay free during journal `sync_data`.
     #[allow(clippy::result_large_err)]
-    async fn react_write<T, F>(
+    async fn react_write<F>(
         &self,
         method: &'static str,
         bytes: Option<(u64, &'static str)>,
-        f: F,
-    ) -> Result<T, Status>
+        prepare: F,
+    ) -> Result<(), Status>
     where
-        T: Send + 'static,
-        F: FnOnce(&LocalBookie) -> open_ledger::Result<T> + Send + 'static,
+        F: FnOnce(
+                &LocalBookie,
+            ) -> open_ledger::Result<Option<(PendingMutation, JournalTicket)>>
+            + Send
+            + 'static,
     {
-        self.react_on(&self.write_pool, method, bytes, f).await
+        let started = Instant::now();
+        let bookie = Arc::clone(&self.bookie);
+        let wait_pool = Arc::clone(&self.wait_pool);
+        let (tx, rx) = oneshot::channel::<open_ledger::Result<()>>();
+        self.write_pool
+            .run(move || match prepare(&bookie) {
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+                Ok(None) => {
+                    let _ = tx.send(Ok(()));
+                }
+                Ok(Some((pending, ticket))) => {
+                    let bookie = Arc::clone(&bookie);
+                    wait_pool.spawn(move || {
+                        let res = (|| {
+                            let end = ticket.wait()?;
+                            bookie.finish_mutation(pending, end)
+                        })();
+                        let _ = tx.send(res);
+                    });
+                }
+            })
+            .await
+            .map_err(|e| Status::internal(format!("work pool join: {e}")))?;
+        let result = rx
+            .await
+            .map_err(|_| Status::internal("journal completer dropped"))?;
+        observe(&self.metrics, method, bytes, started, &result);
+        result.map_err(|e| self.fail_rpc(method, bytes, started, e))
+    }
+
+    /// Record a failed mutate RPC and map to tonic [`Status`].
+    fn fail_rpc(
+        &self,
+        method: &'static str,
+        bytes: Option<(u64, &'static str)>,
+        started: Instant,
+        err: Error,
+    ) -> Status {
+        self.metrics.observe_rpc(
+            method,
+            false,
+            Some(error_kind(&err)),
+            bytes,
+            started,
+        );
+        map_err(err)
     }
 
     /// Seek / range read path (`ReadEntry`, `ReadEntries`).
@@ -316,7 +376,7 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         require_key(&r.master_key)?;
         self.react_write("CreateLedger", None, move |b| {
-            b.create_ledger(r.ledger_id, &r.master_key)
+            b.prepare_create_ledger(r.ledger_id, &r.master_key)
         })
         .await?;
         Ok(Response::new(CreateLedgerResponse {}))
@@ -330,7 +390,7 @@ impl BookieRpc for BookieService {
         require_key(&r.master_key)?;
         let nbytes = r.payload.len() as u64;
         self.react_write("AddEntry", Some((nbytes, "in")), move |b| {
-            b.add_entry(
+            b.prepare_add_entry(
                 r.ledger_id,
                 r.entry_id,
                 r.lac,
@@ -350,7 +410,7 @@ impl BookieRpc for BookieService {
         require_key(&r.master_key)?;
         let nbytes = r.payload.len() as u64;
         self.react_write("RecoveryAddEntry", Some((nbytes, "in")), move |b| {
-            b.recovery_add_entry(
+            b.prepare_recovery_add_entry(
                 r.ledger_id,
                 r.entry_id,
                 r.lac,
@@ -413,7 +473,7 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         require_key(&r.master_key)?;
         self.react_write("FenceLedger", None, move |b| {
-            b.fence_ledger(r.ledger_id, &r.master_key)
+            b.prepare_fence_ledger(r.ledger_id, &r.master_key)
         })
         .await?;
         Ok(Response::new(FenceLedgerResponse {}))
@@ -426,7 +486,7 @@ impl BookieRpc for BookieService {
         let r = req.into_inner();
         require_key(&r.master_key)?;
         self.react_write("SetExplicitLac", None, move |b| {
-            b.set_explicit_lac(r.ledger_id, r.lac, &r.master_key)
+            b.prepare_set_explicit_lac(r.ledger_id, r.lac, &r.master_key)
         })
         .await?;
         Ok(Response::new(SetExplicitLacResponse {}))
@@ -466,8 +526,10 @@ impl BookieRpc for BookieService {
         req: Request<DeleteLedgerRequest>,
     ) -> Result<Response<DeleteLedgerResponse>, Status> {
         let r = req.into_inner();
-        self.react_write("DeleteLedger", None, move |b| b.delete_ledger(r.ledger_id))
-            .await?;
+        self.react_write("DeleteLedger", None, move |b| {
+            b.prepare_delete_ledger(r.ledger_id)
+        })
+        .await?;
         Ok(Response::new(DeleteLedgerResponse {}))
     }
 }
