@@ -1,44 +1,40 @@
-//! Dedicated bookie work pool for journal / disk RPCs.
+//! Dedicated bookie work pools for journal / disk RPCs.
 //!
-//! Isolates LocalBookie I/O from Tokio's shared `spawn_blocking` pool so
-//! reactor latency stays predictable under load.
+//! Isolates [`LocalBookie`](open_ledger::LocalBookie) I/O from Tokio's shared
+//! `spawn_blocking` pool so reactor latency stays predictable under load.
+//! Uses [`crossbeam_channel`] so workers do not serialize on a shared
+//! `Mutex<Receiver>` when dequeuing jobs.
 
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crossbeam_channel::{unbounded, Sender};
 use tokio::sync::oneshot;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Fixed-size worker pool used by gRPC `react` for durable bookie work.
+/// Fixed-size worker pool used by gRPC `react_*` for bookie work.
 pub struct WorkPool {
-    tx: mpsc::Sender<Job>,
+    tx: Sender<Job>,
 }
 
 impl WorkPool {
-    /// Spawn `workers` named threads that pull jobs until the pool is dropped.
-    pub fn new(workers: usize) -> Arc<Self> {
+    /// Spawn `workers` named `{name_prefix}-{i}` threads that pull until drop.
+    pub fn new(name_prefix: &str, workers: usize) -> std::sync::Arc<Self> {
         let n = workers.max(1);
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let (tx, rx) = unbounded::<Job>();
         for i in 0..n {
-            let rx = Arc::clone(&rx);
+            let rx = rx.clone();
+            let name = format!("{name_prefix}-{i}");
             thread::Builder::new()
-                .name(format!("bookie-work-{i}"))
-                .spawn(move || loop {
-                    let job = {
-                        let guard = rx.lock().expect("work pool rx");
-                        guard.recv()
-                    };
-                    match job {
-                        Ok(f) => f(),
-                        Err(_) => break,
+                .name(name)
+                .spawn(move || {
+                    while let Ok(f) = rx.recv() {
+                        f();
                     }
                 })
                 .expect("spawn bookie work thread");
         }
-        Arc::new(Self { tx })
+        std::sync::Arc::new(Self { tx })
     }
 
     /// Default size: `2 * available_parallelism` (at least 4).

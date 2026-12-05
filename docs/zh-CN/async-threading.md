@@ -11,7 +11,7 @@ gRPC C++ 背景：[Callback API Tutorial](https://grpc.io/docs/languages/cpp/cal
 | 角色 | 谁 | 允许 | 禁止 |
 |---|---|---|---|
 | **接收 / reaction** | tonic poll（Rust）；gRPC callback CQ（C++ OpenKV） | 解析请求、投递 WorkPool / 运行 cheap RPC、返回 future / reactor | Journal fsync、睡眠、在接收线程同步等下游 RPC |
-| **工作池** | 专用 `bookie-work-*` 线程（openledgerd）；OpenKV `WorkPool` | Journal + ledger I/O、填响应 | 阻塞 reactor |
+| **工作池** | 专用 `bookie-write-*` / `bookie-read-*` 线程（openledgerd）；OpenKV `WorkPool` | Journal + ledger I/O、填响应 | 阻塞 reactor |
 | **Finish / 回调** | future 完成 → tonic 回包；客户端 `Done` | 发送 status、续跑状态机 | 在接收线程嵌套同步 RPC |
 
 ```text
@@ -19,12 +19,12 @@ Client Async* / Sync 适配
         │  unary gRPC
         ▼
 openledgerd BookieService (tonic async_trait)
-  receive → WorkPool(LocalBookie) 或 cheap 内联 → Finish response
+  receive → write WorkPool | read WorkPool | cheap 内联 → Finish response
 ```
 
 ## 服务端（`openledgerd`）
 
-- 实现：`crates/openledgerd/src/grpc.rs` — 耐久 RPC 经 `react(...)` 投递专用 [`WorkPool`](../../crates/openledgerd/src/work_pool.rs)（`--work-pool-size`，默认 `2×CPU`）；纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
+- 实现：`crates/openledgerd/src/grpc.rs` — 变更 RPC 经 `react_write` 投递写 [`WorkPool`](../../crates/openledgerd/src/work_pool.rs)；`ReadEntry` / `ReadEntries` 经 `react_read` 走独立读池，避免 journal 等待饿死读。两池均用 `crossbeam_channel`（取任务不共享 `Mutex`）。大小：`--work-pool-write-size` / `--work-pool-read-size`（`0` = 自动 `2×CPU`，最少 4；`--work-pool-size` 为写池别名）。纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+work-pool`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。

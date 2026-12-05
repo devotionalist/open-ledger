@@ -11,7 +11,7 @@ Official gRPC C++ background: [Callback API Tutorial](https://grpc.io/docs/langu
 | Role | Who | Allowed | Forbidden |
 |---|---|---|---|
 | **Receive / reaction** | tonic poll thread (Rust); gRPC callback CQ (C++ OpenKV) | Parse request, post WorkPool / run cheap RPC, return future / reactor | Journal fsync, sleep, sync downstream RPC wait |
-| **Work pool** | dedicated `bookie-work-*` threads (openledgerd); OpenKV `WorkPool` | Journal + ledger I/O, fill response | Blocking the reactor |
+| **Work pool** | dedicated `bookie-write-*` / `bookie-read-*` threads (openledgerd); OpenKV `WorkPool` | Journal + ledger I/O, fill response | Blocking the reactor |
 | **Finish / callback** | future completion → tonic response; client `Done` callback | Send status, continue state machine | Nested sync RPC on the receive thread |
 
 ```text
@@ -19,12 +19,12 @@ Client Async* / Sync adapter
         │  unary gRPC
         ▼
 openledgerd BookieService (tonic async_trait)
-  receive → WorkPool(LocalBookie)  or  cheap inline → Finish response
+  receive → write WorkPool | read WorkPool | cheap inline → Finish response
 ```
 
 ## Server (`openledgerd`)
 
-- Service: `crates/openledgerd/src/grpc.rs` — durable RPCs use `react(...)` on a dedicated [`WorkPool`](../crates/openledgerd/src/work_pool.rs) (`--work-pool-size`, default `2×CPU`); memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, `LastEntryId`, `ListEntries`) use `react_cheap` inline.
+- Service: `crates/openledgerd/src/grpc.rs` — mutate RPCs use `react_write` on a write [`WorkPool`](../crates/openledgerd/src/work_pool.rs); `ReadEntry` / `ReadEntries` use `react_read` on a separate read pool so journal waiters cannot starve readers. Both pools use `crossbeam_channel` (no shared `Mutex` on dequeue). Sizes: `--work-pool-write-size` / `--work-pool-read-size` (`0` = auto `2×CPU`, min 4; `--work-pool-size` is a write-pool alias). Memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, `LastEntryId`, `ListEntries`) use `react_cheap` inline.
 - Listen default `:3181`. Log field `model=callback/async-reaction+work-pool`.
 - Hot path must not call blocking stubs or wait on the receive future beyond awaiting the work-pool join.
 - **Graceful shutdown**: SIGTERM / SIGINT → `serve_with_shutdown` stops accept and drains in-flight RPCs (up to `--shutdown-grace-secs`, default 25) → `LocalBookie::flush` → exit. Align k8s `terminationGracePeriodSeconds` above this value.

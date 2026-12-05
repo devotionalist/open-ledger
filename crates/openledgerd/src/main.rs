@@ -1,8 +1,8 @@
 //! openledgerd — local Bookie process for open-ledger.
 //!
 //! Serves Bookie gRPC with a **Callback / async reaction** model (tonic):
-//! receive schedules durable work onto a dedicated WorkPool; memory-only RPCs
-//! finish inline; the reaction future finishes the RPC — equivalent discipline
+//! receive schedules mutate work onto a write [`WorkPool`] and reads onto a
+//! separate read pool; memory-only RPCs finish inline — equivalent discipline
 //! to OpenKV's CallbackService + WorkPool.
 //!
 //! Also serves HTTP admin / metrics on `--http` (`/`, `/metrics`, `/ready`, `/live`).
@@ -85,9 +85,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     ready: bool,
 
-    /// Dedicated bookie work-pool threads for journal / disk RPCs (`0` = auto).
+    /// Write work-pool threads for journal / mutate RPCs (`0` = auto = `2×CPU`, min 4).
+    /// Legacy alias: `--work-pool-size` (same value).
+    #[arg(long, visible_alias = "work-pool-size", default_value_t = 0)]
+    work_pool_write_size: usize,
+
+    /// Read work-pool threads for `ReadEntry` / `ReadEntries` (`0` = auto = `2×CPU`, min 4).
     #[arg(long, default_value_t = 0)]
-    work_pool_size: usize,
+    work_pool_read_size: usize,
 }
 
 #[tokio::main]
@@ -166,13 +171,16 @@ async fn main() -> open_ledger::Result<()> {
     });
 
     let grace = Duration::from_secs(args.shutdown_grace_secs);
-    let pool_size = WorkPool::resolve_size(args.work_pool_size);
-    let pool = WorkPool::new(pool_size);
+    let write_pool_size = WorkPool::resolve_size(args.work_pool_write_size);
+    let read_pool_size = WorkPool::resolve_size(args.work_pool_read_size);
+    let write_pool = WorkPool::new("bookie-write", write_pool_size);
+    let read_pool = WorkPool::new("bookie-read", read_pool_size);
 
     info!(
         %args.listen,
         model = "callback/async-reaction+work-pool",
-        work_pool_size = pool_size,
+        work_pool_write_size = write_pool_size,
+        work_pool_read_size = read_pool_size,
         shutdown_grace_secs = args.shutdown_grace_secs,
         "serving bookie gRPC"
     );
@@ -181,7 +189,8 @@ async fn main() -> open_ledger::Result<()> {
         .add_service(BookieServer::new(BookieService::new(
             Arc::clone(&bookie),
             Arc::clone(&metrics),
-            Arc::clone(&pool),
+            Arc::clone(&write_pool),
+            Arc::clone(&read_pool),
         )))
         .serve_with_shutdown(args.listen, async move {
             wait_shutdown_signal().await;
