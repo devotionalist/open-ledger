@@ -20,8 +20,13 @@ Canonical design: `open-message/docs/design/01-ledger.md`, `17-storage-vs-bookke
 
 | Crate | Role |
 |---|---|
-| `open-ledger` | Library: types, `MemoryBookie`, `LocalBookie` |
-| `openledgerd` | Bookie process: Callback gRPC `:3181` (dedicated WorkPool) |
+| `open-ledger` | Library: types, `MemoryBookie`, `LocalBookie`, in-process quorum client |
+| `open-ledger-oxia` | Oxia / OpenKV coordination, Auditor, Worker |
+| `openledgerd` | Bookie process: Callback gRPC `:3181` (write / wait / read WorkPools) |
+| `openledger-autorecovery` | AutoRecovery sidecar (`:3183`) |
+| `openledger-admin` | Cluster UI + gauges (`:8080`) |
+
+[中文 README](README.zh-CN.md) has the fuller capability / deploy / client-repo map.
 
 ## Quick start
 
@@ -36,19 +41,24 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 {data_dir}/
   bookie_id
   journal/journal-{start}.log   # segmented WAL (BK-style)
+  journal/checkpoint
   ledgers/{ledgerId}/meta.json
   ledgers/{ledgerId}/entries.bin   # OLE2 payloads
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset (+ lac)
 ```
 
-## Roadmap
+## Documentation
 
-| Milestone | Scope |
+English defaults under [`docs/`](docs/); Chinese mirrors under [`docs/zh-CN/`](docs/zh-CN/).
+
+| Doc | Contents |
 |---|---|
-| **M0** | Trait + Memory + Local Journal fsync + unit tests |
-| **M1** | Callback gRPC Bookie; Go `BookieAsync` + sync adapter ([docs/async-threading.md](docs/async-threading.md)) |
-| **M2** | True Qw/Qa multi-bookie; fragment change |
-| **M3** | AutoRecovery hooks / Auditor worker |
+| [docs/architecture.md](docs/architecture.md) | Boundaries, repo map, invariants |
+| [docs/design.md](docs/design.md) | E/Qw/Qa, Bookie API, recover, AutoRecovery |
+| [docs/async-threading.md](docs/async-threading.md) | Callback gRPC + WorkPools (write / wait / read) |
+| [docs/development.md](docs/development.md) | Dev norms and test layers |
+| [docs/deploy/local-k8s.md](docs/deploy/local-k8s.md) | Build images, import to k3s, deploy |
+| [docs/deploy/failure-tests.md](docs/deploy/failure-tests.md) | Fault matrix and pass criteria |
 
 ## License
 
