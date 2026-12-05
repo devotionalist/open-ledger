@@ -137,24 +137,24 @@ A successful mutation is persisted in this order:
 
 ```text
 prepare (in-memory validation)
-→ append to journal + group fsync
+→ append to journal + group fsync   ← ack durability boundary
 → per-ledger FIFO apply + write ledger directory (parallel across different ledgers):
      create / fence / explicit LAC → write meta.json (create empty entries.bin / index.bin if needed)
      add → append one OLE2 record to entries.bin and one OLI1 record to index.bin (no fsync yet)
      delete → remove the directory
-→ for adds: entries.bin + index.bin group fsync (dirty ledgers)
+→ for adds: schedule entries.bin + index.bin group fsync (do not block ack)
 → global ordered advance of the in-memory checkpoint past the journal record;
-  rewrite the checkpoint file only when the lag vs last fsynced value reaches ~1 MiB
-  (or on flush / rotate-driven GC catch-up)
+  rewrite the checkpoint file only after entries are durable when lag reaches ~1 MiB
+  (or on flush / rotate-driven GC catch-up, which force entries first)
 ```
 
-Therefore on a normal return, the ledger directory has already caught up with the journal, and restart need not replay that record. If the process crashes after journal fsync but before the checkpoint file catches up, restart replays from the on-disk checkpoint (possibly a longer suffix); replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` is allowed: offset-only slots **stream-copy** OLE2 bytes from the existing file (no full payload hydrate); the hot path must not rewrite whole ledgers.
+Ack returns once the journal force covers the record; journal is the WAL. Entries/index catch up asynchronously so add latency is one group fsync, not two. Disk checkpoint (and thus journal segment GC) must not advance past a record until that ledger’s entries/index force has completed — otherwise a crash after GC could lose data that lived only in the journal. If the process crashes after journal fsync but before the checkpoint file catches up, restart replays from the on-disk checkpoint (possibly a longer suffix); replay of add / fence / delete is idempotent. On open, if replay needs it, a **one-shot** rewrite of `entries.bin` and `index.bin` is allowed: offset-only slots **stream-copy** OLE2 bytes from the existing file (no full payload hydrate); the hot path must not rewrite whole ledgers.
 
 **Journal rotate + GC (BookKeeper-style):** when the active segment reaches `JournalBatch::max_segment_bytes` (default **64 MiB**; `0` disables), the bookie rolls a new `journal-{globalTip}.log`. Segment GC uses the **on-disk** checkpoint only (never the ahead-of-file memory cursor). Sealed segments whose end offset is `<=` that value are deleted. Only fully checkpointed bytes are dropped — they already live under `ledgers/`. Configure via `openledgerd --journal-max-segment-bytes`.
 
 Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying remaining journal files cannot rebuild history that lived only in deleted segments; ledger storage is authoritative for that range.
 
-Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**: callers only register work and wait on a ticket. The journal flusher **batches appends** then one `sync_data`; both flushers coalesce up to `max_delay` (default **5ms**) or `max_records` (default **64**), and flush early after a ~1ms quiet slice when arrivals pause. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Each ack still waits until covering forces complete — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
+Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**. Journal callers register work and wait on a ticket; add paths only mark entries dirty and return after the journal force. The journal flusher **batches appends** then one `sync_data`; both flushers coalesce up to `max_delay` (default **5ms**) or `max_records` (default **64**), and flush early after a ~1ms quiet slice when arrivals pause. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Ack waits for the covering **journal** force only — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`.
 
 Prefer **`PipelineWriter`** (or async clients with multiple in-flight adds) so a single writer can fill batches; `submit` schedules the write-set append on a **shared worker pool**, and `confirm` joins Qa. Quorum `append_entry` / recoveryAdd **race** for Qa (conclude once enough acks arrive); ensemble `createLedger`, recovery fence (early-exit once every fragment has write-quorum coverage), `readLastConfirmed`, and probes contact bookies **in parallel**. One-at-a-time `LedgerWriter` is correct but coalesces only within each force window.
 
