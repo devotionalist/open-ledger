@@ -25,6 +25,27 @@ A single bookie does not know the ensemble. When `E > Qw`, local entry ids have 
 | Path | Role |
 |---|---|
 | `crates/open-ledger` | `Bookie`, `LocalBookie`, `MemoryBookie`, in-process quorum client, Oxia key layout |
+
+### `crates/open-ledger/src` module map
+
+| Module | Owns |
+|---|---|
+| `types` / `error` / `store` | IDs, errors, `Bookie` + `LedgerStore` traits |
+| `bookie_state` | In-memory ledger map, prepare/apply (shared by memory + local bookie) |
+| `journal` | OLJ1 codec + segmented WAL (group commit, ticket, rotate/GC) |
+| `entries` | `entries.bin` / `index.bin` group flush |
+| `flush_coalesce` | Shared batch coalesce (delay / max / kick) for journal + entries |
+| `durable_io` | Low-level write + `fdatasync` helpers |
+| `ledger_disk` | On-disk ledger dir (`meta.json` / `entries.bin` / `index.bin` / ckpt file) |
+| `checkpoint` | Per-ledger apply FIFO + global checkpoint cursor |
+| `local_bookie` | Durable directory `LocalBookie` |
+| `memory_bookie` | Process-local `MemoryBookie` (tests / embed) |
+| `quorum` | Cross-bookie quorum append / fence / recover |
+| `writer` | Sync + pipelined ledger writers |
+| `striping` | Round-robin write sets / fence coverage |
+| `ledger_meta` | Ledger metadata store trait + memory stand-in |
+| `keys` (`meta_keys.rs`) | Oxia/OpenKV coordination key layout |
+| `orphan_gc` | Orphan ledger mark / reap |
 | `crates/open-ledger-oxia` | `OxiaMetaStore`, registry, election, Auditor, ReplicationWorker ([oxia-client](https://github.com/oxia-db/oxia-client-rust)) |
 | `crates/openledgerd` | Bookie process: local directory + **Callback** gRPC `:3181` (write/read WorkPools; journal wait off-pool) |
 | Threading | [async-threading.md](./async-threading.md) — receive → prepare → ticket wait → finish |
@@ -36,6 +57,7 @@ A single bookie does not know the ensemble. When `E > Qw`, local entry ids have 
 | Question | Section |
 |---|---|
 | Callback / async receive vs WorkPool | [async-threading.md](./async-threading.md) |
+| AddEntry write control flow | [write-path.md](./write-path.md) |
 | Who stores what; where the client lives | [design.md §1 Boundaries](./design.md#1-boundaries) |
 | E / Qw / Qa and write sets | [§2](./design.md#2-replication-parameters) |
 | Metadata vs bookie-local state | [§3](./design.md#3-two-kinds-of-state) |

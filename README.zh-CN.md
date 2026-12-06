@@ -93,6 +93,8 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 |---|---|
 | [docs/zh-CN/architecture.md](docs/zh-CN/architecture.md) | 边界、仓库地图、不变量、读哪一节 |
 | [docs/zh-CN/design.md](docs/zh-CN/design.md) | E/Qw/Qa、两套状态、Bookie API、recover、AR |
+| [docs/zh-CN/async-threading.md](docs/zh-CN/async-threading.md) | Callback gRPC + 写/等/读 WorkPool |
+| [docs/zh-CN/write-path.md](docs/zh-CN/write-path.md) | 写入控制流（prepare → journal force → finish） |
 | [docs/zh-CN/development.md](docs/zh-CN/development.md) | 开发规范与测试分层 |
 | [docs/zh-CN/deploy/local-k8s.md](docs/zh-CN/deploy/local-k8s.md) | 构建镜像、导入 k3s、部署 |
 | [docs/zh-CN/deploy/failure-tests.md](docs/zh-CN/deploy/failure-tests.md) | 单元 / k8s 故障矩阵与通过标准 |

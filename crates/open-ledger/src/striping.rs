@@ -1,9 +1,9 @@
-//! Round-robin write sets and fence coverage.
+//! Ensemble striping: round-robin write sets and fence coverage.
 
 use std::collections::HashSet;
 
 use crate::error::{Error, Result};
-use crate::meta::LedgerMeta;
+use crate::ledger_meta::LedgerMeta;
 use crate::types::{BookieId, EntryId, Fragment, Quorum};
 
 /// Write quorum for `entry_id`: `Qw` bookies starting at `entry_id % E`.

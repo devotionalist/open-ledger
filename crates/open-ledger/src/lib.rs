@@ -10,36 +10,39 @@
 
 #![deny(missing_docs)]
 
-mod client;
-mod disk;
-mod distribution;
+mod bookie_state;
+mod checkpoint;
 mod durable_io;
+mod entries;
 mod error;
+mod flush_coalesce;
 mod journal;
+mod ledger_disk;
+mod ledger_meta;
+mod local_bookie;
+mod memory_bookie;
+#[path = "meta_keys.rs"]
 pub mod keys;
-mod local;
-mod memory;
-mod meta;
-mod orphan;
-mod state;
+mod orphan_gc;
+mod quorum;
 mod store;
+mod striping;
 mod types;
 mod writer;
 
-pub use client::{
+pub use entries::EntriesBatch;
+pub use error::{Error, Result};
+pub use journal::{JournalBatch, JournalTicket, PendingMutation};
+pub use ledger_meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
+pub use local_bookie::{AdminSnapshot, LedgerSummary, LocalBookie};
+pub use memory_bookie::MemoryBookie;
+pub use orphan_gc::{mark_orphan, reap_orphans, DEFAULT_ORPHAN_GRACE_MS};
+pub use quorum::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, create_open_ledger_allocated, read_entry_quorum, recover_ledger,
 };
-pub use distribution::{fragment_for, write_quorum_covered, write_set};
-pub use error::{Error, Result};
-pub use local::{
-    AdminSnapshot, EntriesBatch, JournalBatch, JournalTicket, LedgerSummary, LocalBookie,
-    PendingMutation,
-};
-pub use memory::MemoryBookie;
-pub use meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
-pub use orphan::{mark_orphan, reap_orphans, DEFAULT_ORPHAN_GRACE_MS};
 pub use store::{Bookie, LedgerStore};
+pub use striping::{fragment_for, write_quorum_covered, write_set};
 pub use types::{
     BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, LedgerState, MetaState, Quorum,
     WriteQuorum,

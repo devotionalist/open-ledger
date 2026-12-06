@@ -56,6 +56,9 @@ English defaults under [`docs/`](docs/); Chinese mirrors under [`docs/zh-CN/`](d
 | [docs/architecture.md](docs/architecture.md) | Boundaries, repo map, invariants |
 | [docs/design.md](docs/design.md) | E/Qw/Qa, Bookie API, recover, AutoRecovery |
 | [docs/async-threading.md](docs/async-threading.md) | Callback gRPC + WorkPools (write / wait / read) |
+| [docs/write-path.md](docs/write-path.md) | Write-path control flow (prepare → journal force → finish) |
+| [docs/finish-mutation.md](docs/finish-mutation.md) | `finish_mutation` steps, data touched, flush blocking |
+| [docs/journal-force-state.md](docs/journal-force-state.md) | `JournalForceState` group-commit control plane |
 | [docs/development.md](docs/development.md) | Dev norms and test layers |
 | [docs/deploy/local-k8s.md](docs/deploy/local-k8s.md) | Build images, import to k3s, deploy |
 | [docs/deploy/failure-tests.md](docs/deploy/failure-tests.md) | Fault matrix and pass criteria |

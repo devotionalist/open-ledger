@@ -4,6 +4,8 @@
 
 open-ledger Bookie gRPC 与 OpenKV 相同，采用 **Callback / 异步 reaction** 纪律（`CallbackService` + WorkPool）：接收路径只投递；Journal fsync / 盘 I/O 在工作池；纯内存 RPC 可内联完成；完成后再 Finish RPC。
 
+写入控制流（prepare → journal force → finish）：[write-path.md](./write-path.md)。
+
 gRPC C++ 背景：[Callback API Tutorial](https://grpc.io/docs/languages/cpp/callback/)。
 
 ## 角色

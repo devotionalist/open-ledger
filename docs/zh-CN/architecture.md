@@ -26,6 +26,27 @@ AutoRecovery sidecar      Auditor（选主）+ ReplicationWorker（补到本机 
 | 路径 | 角色 |
 |---|---|
 | `crates/open-ledger` | `Bookie`、`LocalBookie`、`MemoryBookie`，同进程 quorum client，Oxia key 布局 |
+
+### `crates/open-ledger/src` 模块划分
+
+| 模块 | 职责 |
+|---|---|
+| `types` / `error` / `store` | ID、错误、`Bookie` + `LedgerStore` trait |
+| `bookie_state` | 内存 ledger 图、prepare/apply（memory / local bookie 共用） |
+| `journal` | OLJ1 编解码 + 分段 WAL（合批 force、ticket、rotate/GC） |
+| `entries` | `entries.bin` / `index.bin` 合批 flush |
+| `flush_coalesce` | journal + entries 共用合批（delay / max / kick） |
+| `durable_io` | 底层 write + `fdatasync` 辅助 |
+| `ledger_disk` | 磁盘上的 ledger 目录（meta / entries / index / ckpt 文件） |
+| `checkpoint` | 每 ledger apply FIFO + 全局 checkpoint 游标 |
+| `local_bookie` | 耐久目录 `LocalBookie` |
+| `memory_bookie` | 进程内 `MemoryBookie`（测试 / 嵌入） |
+| `quorum` | 跨 bookie 的 quorum 写 / fence / recover |
+| `writer` | 同步 + 流水线 ledger writer |
+| `striping` | 轮转 write set / fence 覆盖 |
+| `ledger_meta` | Ledger 元数据 store trait + 内存实现 |
+| `keys`（`meta_keys.rs`） | Oxia/OpenKV 协调 key 布局 |
+| `orphan_gc` | Orphan ledger 标记 / 回收 |
 | `crates/open-ledger-oxia` | `OxiaMetaStore`、registry、election、Auditor、ReplicationWorker（[oxia-client](https://github.com/oxia-db/oxia-client-rust)） |
 | `crates/openledgerd` | Bookie 进程：本地目录 + **Callback** gRPC `:3181`（写/读 WorkPool；journal 等待在池外） |
 | 线程模型 | [async-threading.md](./async-threading.md) — 接收 → prepare → 等 ticket → finish |
@@ -37,6 +58,7 @@ AutoRecovery sidecar      Auditor（选主）+ ReplicationWorker（补到本机 
 | 问题 | 章节 |
 |---|---|
 | Callback / 接收 vs WorkPool | [async-threading.md](./async-threading.md) |
+| AddEntry 写入控制流 | [write-path.md](./write-path.md) |
 | 谁存什么、client 放哪 | [design.md §1 边界](./design.md#1-边界) |
 | E / Qw / Qa 与 write set | [§2](./design.md#2-复制参数) |
 | metadata 与 bookie 本地状态 | [§3](./design.md#3-两套状态) |

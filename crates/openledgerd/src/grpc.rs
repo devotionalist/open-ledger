@@ -118,6 +118,7 @@ impl BookieService {
         let bookie = Arc::clone(&self.bookie);
         let wait_pool = Arc::clone(&self.wait_pool);
         let (tx, rx) = oneshot::channel::<open_ledger::Result<()>>();
+
         self.write_pool
             .run(move || match prepare(&bookie) {
                 Err(e) => {
@@ -139,6 +140,7 @@ impl BookieService {
             })
             .await
             .map_err(|e| Status::internal(format!("work pool join: {e}")))?;
+
         let result = rx
             .await
             .map_err(|_| Status::internal("journal completer dropped"))?;

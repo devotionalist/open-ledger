@@ -3,7 +3,7 @@
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
-use crate::state::{BookieState, Rec};
+use crate::bookie_state::{BookieState, Rec};
 use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 

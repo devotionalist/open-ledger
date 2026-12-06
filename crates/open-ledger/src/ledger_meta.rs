@@ -1,4 +1,4 @@
-//! Ledger metadata (owned by the metadata service).
+//! Ledger metadata store (owned by the metadata service).
 //!
 //! [`MemoryMetaStore`] is an in-process stand-in so recovery can be tested here.
 //! Production metadata is provided by an external service.

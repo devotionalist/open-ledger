@@ -1,4 +1,4 @@
-//! In-memory bookie ledger state.
+//! In-memory bookie ledger map and prepare/apply rules.
 //!
 //! `prepare` is the user-path check. `apply` is the committed mutation and is
 //! what journal replay runs. A normal add is journaled only while the ledger

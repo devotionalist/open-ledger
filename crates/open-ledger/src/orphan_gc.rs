@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::meta::{unix_now_ms, LedgerMeta, LedgerMetaStore};
+use crate::ledger_meta::{unix_now_ms, LedgerMeta, LedgerMetaStore};
 use crate::store::Bookie;
 use crate::types::{BookieId, LedgerId, MetaState};
 
@@ -143,8 +143,8 @@ fn should_still_delete(meta: &LedgerMeta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::MemoryBookie;
-    use crate::meta::MemoryMetaStore;
+    use crate::memory_bookie::MemoryBookie;
+    use crate::ledger_meta::MemoryMetaStore;
     use crate::store::Bookie;
 
     #[test]

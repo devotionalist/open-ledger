@@ -9,12 +9,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::client::{
+use crate::quorum::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, read_entry_quorum,
 };
 use crate::error::{Error, Result};
-use crate::meta::{LedgerMeta, LedgerMetaStore};
+use crate::ledger_meta::{LedgerMeta, LedgerMetaStore};
 use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
@@ -367,8 +367,8 @@ fn bookie_refs(bookies: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::MemoryBookie;
-    use crate::meta::MemoryMetaStore;
+    use crate::memory_bookie::MemoryBookie;
+    use crate::ledger_meta::MemoryMetaStore;
     use std::sync::Barrier;
     use std::time::Duration;
 

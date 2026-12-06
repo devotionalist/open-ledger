@@ -1,4 +1,4 @@
-//! Coordination key layout for ledger metadata and AutoRecovery.
+//! Metadata / AutoRecovery coordination key layout (`open_ledger::keys`).
 //!
 //! Shared by Oxia and OpenKV backends. OpenKV has no Gateway range scan, so
 //! listing uses DS Set indexes under [`index_ledgers`] / [`index_bookies`] /

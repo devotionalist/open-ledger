@@ -7,6 +7,23 @@ alwaysApply: true
 
 Comments and docs are **English** (same as `docs/` default). Prefer rustdoc over narrative `//` noise.
 
+## No Chinese (hard rule)
+
+- **Never** put Chinese (or other CJK) in `//`, `///`, `//!`, block comments, or TODOs in source.
+- Proto / Go / shell comment text follows the same rule.
+- User chat may be Chinese; **generated or edited code comments stay English**.
+- If you see Chinese in comments while editing, **delete or rewrite to English** in the same change.
+
+```rust
+// ❌ BAD
+// 等待 journal force 完成
+let end = ticket.wait()?;
+
+// ✅ GOOD
+// Block until journal group sync covers this record.
+let end = ticket.wait()?;
+```
+
 ## Required form
 
 - **Module / crate**: `//!` at the top — what this unit owns and its hard invariants.
@@ -30,7 +47,7 @@ pub fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> { /* ... */ }
 | State durability, fence, quorum, or CAS invariants | Narrate the next line (`// increment i`) |
 | Document error / edge behavior callers must handle | Paste design.md sections into every fn |
 | Keep comments true after edits; delete stale ones | Leave TODOs without owner/context |
-| One short sentence when enough; expand only for protocol | Banner comments, emoji, or Chinese in code comments |
+| One short sentence when enough; expand only for protocol | Banner comments, emoji, or any non-English comment text |
 
 ```rust
 // ❌ BAD — restates code

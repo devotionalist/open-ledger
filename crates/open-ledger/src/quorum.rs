@@ -1,6 +1,6 @@
-//! Client algorithms: quorum append, fence coverage, ledger recovery.
+//! Quorum algorithms: append, fence coverage, ledger recovery.
 //!
-//! These run in the broker (or a test), across bookies. A single bookie cannot
+//! Runs in the broker (or tests) across many bookies. A single bookie cannot
 //! seal a ledger tail — striping means its highest entry is not the ledger tail.
 
 use std::collections::btree_map::Entry as BTreeEntry;
@@ -9,9 +9,9 @@ use std::sync::mpsc;
 
 use bytes::Bytes;
 
-use crate::distribution::{fragment_for, write_quorum_covered, write_set};
+use crate::striping::{fragment_for, write_quorum_covered, write_set};
 use crate::error::{Error, Result};
-use crate::meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
+use crate::ledger_meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
 use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quorum};
 
@@ -753,8 +753,8 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::MemoryBookie;
-    use crate::meta::MemoryMetaStore;
+    use crate::memory_bookie::MemoryBookie;
+    use crate::ledger_meta::MemoryMetaStore;
 
     const KEY: &[u8] = b"k";
 

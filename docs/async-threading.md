@@ -4,6 +4,8 @@
 
 open-ledger Bookie gRPC follows the same **Callback / async reaction** discipline as OpenKV (`CallbackService` + WorkPool): the receive path only schedules work; disk I/O and journal fsync run off the reactor; completion finishes the RPC.
 
+Write-path control flow (prepare → journal force → finish): [write-path.md](./write-path.md).
+
 Official gRPC C++ background: [Callback API Tutorial](https://grpc.io/docs/languages/cpp/callback/).
 
 ## Roles

@@ -1,4 +1,4 @@
-//! Ledger directory on disk.
+//! On-disk ledger directory layout and file I/O.
 //!
 //! `meta.json` is small and rewritten on create / fence / explicit LAC.
 //! `entries.bin` is an **append-only** entry log (OLE2). Hot-path adds never
@@ -26,7 +26,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::state::{BookieState, EntrySlot, LedgerMem};
+use crate::bookie_state::{BookieState, EntrySlot, LedgerMem};
 use crate::types::{Entry, EntryId, LedgerId};
 
 const ENTRIES_MAGIC: &[u8; 4] = b"OLE2";
@@ -663,7 +663,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::LedgerMem;
+    use crate::bookie_state::LedgerMem;
     use tempfile::tempdir;
 
     fn empty_led(key: &[u8]) -> LedgerMem {
