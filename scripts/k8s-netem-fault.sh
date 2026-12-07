@@ -6,7 +6,7 @@ set -euo pipefail
 NS="${NS:-open-ledger}"
 TIMEOUT="${TIMEOUT:-180s}"
 TRAFFIC_DURATION="${TRAFFIC_DURATION:-50s}"
-BOOKIE_COUNT="${BOOKIE_COUNT:-8}"
+BOOKIE_COUNT="${BOOKIE_COUNT:-3}"
 GO_CLIENT="${GO_CLIENT:-$HOME/workspace/open-ledger-client-go}"
 DELAY="${DELAY:-80ms}"
 TARGET="${TARGET:-bookie-0}"

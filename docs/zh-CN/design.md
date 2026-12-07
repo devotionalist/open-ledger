@@ -276,7 +276,7 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 | OPEN 尾段 | 先等 grace，再 fence 再复制；不改 entryId / payload |
 | 背压 | `max_tasks_per_tick` 限制每轮任务数；`entry_interval` 节流 `recoveryAdd`；`max_copy_bytes_per_tick` 限制每轮复制字节（预算耗尽则留下 task 下轮继续，防 #3408 类风暴） |
 
-Worker **只补本机 bookie**（同 Pod）。k8s：Oxia STS×1 + bookie STS×8（每 Pod `openledgerd` + `openledger-autorecovery`）。
+Worker **只补本机 bookie**（同 Pod）。k8s：Oxia STS×1 + bookie STS×3（每 Pod `openledgerd` + `openledger-autorecovery`）。
 
 M0 允许调用方使用 `E = Qw = Qa = 1`，API 和 metadata 仍然携带 E/Qw/Qa。
 

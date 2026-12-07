@@ -7,6 +7,7 @@ set -euo pipefail
 
 NS="${NS:-open-ledger}"
 TIMEOUT="${TIMEOUT:-300}"
+BOOKIE_COUNT="${BOOKIE_COUNT:-3}"
 GO_CLIENT="${GO_CLIENT:-$HOME/workspace/open-ledger-client-go}"
 TARGET="${TARGET:-bookie-0}"
 ENSEMBLE_IDS="${ENSEMBLE_IDS:-bookie-0,bookie-1,bookie-2}"
@@ -118,9 +119,10 @@ if ((${#ENS_ARR[@]} < 3)); then
   log "ENSEMBLE_IDS must list >= 3 bookies"
   exit 2
 fi
-# Dial all ensemble members plus a few extras so verify can reach replacements.
+# Dial ensemble members plus any other live STS ordinals so verify can reach replacements.
 DIAL_IDS=("${ENS_ARR[@]}")
-for extra in bookie-3 bookie-4 bookie-5 bookie-6 bookie-7; do
+for ((i = 0; i < BOOKIE_COUNT; i++)); do
+  extra="bookie-${i}"
   skip=0
   for e in "${ENS_ARR[@]}"; do
     [[ "$e" == "$extra" ]] && skip=1 && break

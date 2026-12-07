@@ -8,7 +8,7 @@
 
 1. **集群用例一律先跑持续 Go append+read** 再注障（共用 `scripts/lib/k8s-traffic.sh`）。仅当注入超过仲裁（`>=Qw`）或 meta 全挂时允许预期停顿，之后必须愈合且 R/W 恢复。
 2. Host `U*` / `S*` 不要求集群流量。
-3. 默认 quorum：`E=8,Qw=3,Qa=2`（`BOOKIE_COUNT=`）。前置：[local-k8s.md](./local-k8s.md)；Go 客户端 `open-ledger-client-go`（`GO_CLIENT=`）。
+3. 默认 quorum：`E=3,Qw=3,Qa=2`（`BOOKIE_COUNT=`）。前置：[local-k8s.md](./local-k8s.md)；Go 客户端 `open-ledger-client-go`（`GO_CLIENT=`）。
 
 ## 0.1 快速执行
 
@@ -94,7 +94,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 ## 5. K8s E/Qw/Qa recover（生产矩阵）
 
 脚本：[`scripts/k8s-recover-fault.sh`](../../scripts/k8s-recover-fault.sh)  
-实现：`open-ledger-client-go/integration`（`-tags=integration`，默认 8 bookie）。
+实现：`open-ledger-client-go/integration`（`-tags=integration`，默认 3 bookie）。
 
 | ID | 用例 | Quorum | 注入 | 期望 |
 |---|---|---|---|---|

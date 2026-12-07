@@ -4,7 +4,7 @@ set -euo pipefail
 
 NS="${NS:-open-ledger}"
 TIMEOUT="${TIMEOUT:-180s}"
-BOOKIE_COUNT="${BOOKIE_COUNT:-8}"
+BOOKIE_COUNT="${BOOKIE_COUNT:-3}"
 PERF_DURATION="${PERF_DURATION:-45s}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib/k8s-traffic.sh

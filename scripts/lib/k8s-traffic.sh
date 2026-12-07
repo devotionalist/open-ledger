@@ -2,7 +2,7 @@
 # shellcheck shell=bash
 
 : "${NS:=open-ledger}"
-: "${BOOKIE_COUNT:=8}"
+: "${BOOKIE_COUNT:=3}"
 : "${GO_CLIENT:=$HOME/workspace/open-ledger-client-go}"
 : "${ROOT:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 : "${TRAFFIC_BIN:=$ROOT/target/ol-traffic}"

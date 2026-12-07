@@ -6,7 +6,7 @@ set -euo pipefail
 NS="${NS:-open-ledger}"
 GO_CLIENT="${GO_CLIENT:-$HOME/workspace/open-ledger-client-go}"
 TIMEOUT="${TIMEOUT:-300s}"
-BOOKIE_COUNT="${BOOKIE_COUNT:-8}"
+BOOKIE_COUNT="${BOOKIE_COUNT:-3}"
 
 log() { printf '%s\n' "$*"; }
 

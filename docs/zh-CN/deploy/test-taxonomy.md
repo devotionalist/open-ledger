@@ -9,7 +9,7 @@ open-ledger 验证的规范分类。矩阵与脚本见 [failure-tests.md](./fail
 | 层 | 流量 | 位置 |
 |---|---|---|
 | **Host** | 无 | 开发机（`cargo`、本地 `--smoke`） |
-| **Cluster** | **一律**先持续 Go append+read 再注障 | Colima k3s `open-ledger`，默认 `E=8,Qw=3,Qa=2` |
+| **Cluster** | **一律**先持续 Go append+read 再注障 | Colima k3s `open-ledger`，默认 `E=3,Qw=3,Qa=2` |
 
 ## 集群四支柱
 

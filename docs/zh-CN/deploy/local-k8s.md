@@ -71,7 +71,7 @@ kubectl apply -k deploy/k8s/monitoring
 ```
 
 - Oxia：`oxia-0`
-- Bookie×8：`bookie-0`…`bookie-7`，每 Pod 两容器；`--bookie-id` / registry 用 Pod 名；每副本一块 1Gi PVC。主测试 quorum `E=8,Qw=3,Qa=2`。
+- Bookie×3：`bookie-0`…`bookie-2`，每 Pod 两容器；`--bookie-id` / registry 用 Pod 名；每副本一块 1Gi PVC。主测试 quorum `E=3,Qw=3,Qa=2`（`BOOKIE_COUNT=`）。
 - Admin：`openledger-admin` Deployment。
 
 ## 确认

@@ -9,7 +9,7 @@ Canonical classification for open-ledger verification. Matrix details and script
 | Layer | Traffic | Where |
 |---|---|---|
 | **Host** | No | Dev machine (`cargo`, local `--smoke`) |
-| **Cluster** | **Always** continuous Go append+read before inject | Colima k3s `open-ledger`, default `E=8,Qw=3,Qa=2` |
+| **Cluster** | **Always** continuous Go append+read before inject | Colima k3s `open-ledger`, default `E=3,Qw=3,Qa=2` |
 
 ## Cluster pillars
 

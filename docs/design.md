@@ -274,7 +274,7 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 | OPEN tail segment | Wait for grace first, then fence, then replicate; do not change entryId / payload |
 | Backpressure | `max_tasks_per_tick` caps tasks per round; `entry_interval` throttles `recoveryAdd`; `max_copy_bytes_per_tick` caps bytes copied per round (when budget is exhausted, leave the task for the next round; prevents #3408-class storms) |
 
-The Worker **only repairs the local bookie** (same Pod). k8s: Oxia STS×1 + bookie STS×8 (each Pod runs `openledgerd` + `openledger-autorecovery`).
+The Worker **only repairs the local bookie** (same Pod). k8s: Oxia STS×1 + bookie STS×3 (each Pod runs `openledgerd` + `openledger-autorecovery`).
 
 M0 allows callers to use `E = Qw = Qa = 1`; the API and metadata still carry E/Qw/Qa.
 

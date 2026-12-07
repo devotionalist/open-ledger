@@ -8,7 +8,7 @@ Aligned with [design.md §7](../design.md#7-failures). **Case taxonomy** (Host /
 
 1. **Cluster cases always run under continuous Go append+read** before inject (shared `scripts/lib/k8s-traffic.sh`). Expected stall only when inject exceeds quorum (`>=Qw`) or total meta loss — then must heal and R/W resume.
 2. Host `U*` / `S*` do not require cluster traffic.
-3. Default quorum: `E=8,Qw=3,Qa=2` (`BOOKIE_COUNT=`). Prereq: [local-k8s.md](./local-k8s.md); Go client `open-ledger-client-go` (`GO_CLIENT=`).
+3. Default quorum: `E=3,Qw=3,Qa=2` (`BOOKIE_COUNT=`). Prereq: [local-k8s.md](./local-k8s.md); Go client `open-ledger-client-go` (`GO_CLIENT=`).
 
 ## 0.1 Quick run
 
@@ -94,7 +94,7 @@ Script: [`scripts/k8s-traffic-fault.sh`](../../scripts/k8s-traffic-fault.sh).
 ## 5. K8s E/Qw/Qa recover (production matrix)
 
 Script: [`scripts/k8s-recover-fault.sh`](../../scripts/k8s-recover-fault.sh)  
-Impl: `open-ledger-client-go/integration` (`-tags=integration`, default 8 bookies).
+Impl: `open-ledger-client-go/integration` (`-tags=integration`, default 3 bookies).
 
 | ID | Test | Quorum | Inject | Expect |
 |---|---|---|---|---|
