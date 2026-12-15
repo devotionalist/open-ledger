@@ -25,7 +25,8 @@ pub struct WorkerConfig {
     pub poll_interval: Duration,
     /// Grace before fencing an OPEN ledger's last fragment (BK open-ledger grace).
     pub open_ledger_grace: Duration,
-    /// Local bookie id (never rereplicate fragments that already include it).
+    /// Local bookie id. Spare targets must not already be in the ensemble;
+    /// when equal to `missing_bookie`, the worker repairs data in place.
     pub local_bookie_id: String,
     /// Local bookie gRPC address (usually `127.0.0.1:3181` in-pod).
     pub local_bookie_addr: String,
@@ -177,6 +178,20 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
     }
 
     /// Returns Ok(true) when this ledger no longer needs the task for `missing_bookie`.
+    ///
+    /// Purpose: Copy missing replica bytes onto the local bookie, then either
+    /// CAS-replace the ensemble slot (spare) or keep the id (repair-in-place).
+    ///
+    /// Steps:
+    /// 1. Ensure local ledger storage exists (`create_ledger`).
+    /// 2. For each fragment that needs local work (spare or inplace), optionally
+    ///    fence an OPEN tail, then copy entries from surviving ensemble members.
+    /// 3. Spare path: CAS `missing_bookie` → `local_bookie_id` in the fragment.
+    ///    In-place path (`local == missing`): skip CAS; data restore is enough.
+    /// 4. Return true when spare ensemble no longer lists missing, or inplace
+    ///    copy finished for all applicable fragments.
+    ///
+    /// Returns Ok(false) on byte-budget stop or CAS version conflict (retry later).
     fn process_task(
         &self,
         task: &RereplicateTask,
@@ -186,15 +201,18 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         bytes_left: &mut Option<usize>,
         copied: &mut CopyStats,
     ) -> Result<bool> {
+        let inplace = self.config.local_bookie_id == task.missing_bookie;
         let mut meta = self.metas.get(task.ledger_id)?;
         // Match in-process rereplicate: ensure local storage exists before recoveryAdd.
         local.create_ledger(task.ledger_id, &meta.master_key)?;
         let mut changed = false;
+        let mut touched = false;
 
         for frag_idx in 0..meta.fragments.len() {
             if !needs_local_rereplicate(&meta.fragments[frag_idx].ensemble, task, &self.config) {
                 continue;
             }
+            touched = true;
 
             let is_last = frag_idx + 1 == meta.fragments.len();
             if meta.state == MetaState::Open && is_last {
@@ -218,6 +236,12 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                 return Ok(false);
             }
 
+            if inplace {
+                // Same bookie id stays in the ensemble; entries were repaired locally.
+                changed = true;
+                continue;
+            }
+
             meta = self.metas.get(task.ledger_id)?;
             let mut next = meta.clone();
             for bookie in &mut next.fragments[frag_idx].ensemble {
@@ -238,6 +262,10 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
             }
         }
 
+        if inplace {
+            // No fragment listed this bookie as missing → nothing to do; complete.
+            return Ok(changed || !touched);
+        }
         Ok(changed && !ledger_still_missing(&meta, &task.missing_bookie))
     }
 
@@ -357,13 +385,24 @@ struct CopyStats {
     bytes: u64,
 }
 
+/// Whether this worker should copy a fragment for `task`.
+///
+/// Spare path: ensemble still lists `missing_bookie` and local is not a member
+/// (classic BK rereplicate onto a new bookie).
+/// In-place path: local **is** the missing bookie (returned empty after wipe
+/// while still listed in the ensemble) — copy from peers, keep the ensemble id.
 fn needs_local_rereplicate(
     ensemble: &[String],
     task: &RereplicateTask,
     config: &WorkerConfig,
 ) -> bool {
-    ensemble.iter().any(|b| b == &task.missing_bookie)
-        && !ensemble.iter().any(|b| b == &config.local_bookie_id)
+    if !ensemble.iter().any(|b| b == &task.missing_bookie) {
+        return false;
+    }
+    if config.local_bookie_id == task.missing_bookie {
+        return true;
+    }
+    !ensemble.iter().any(|b| b == &config.local_bookie_id)
 }
 
 /// Returns true when the budget is already exhausted (caller must not write).

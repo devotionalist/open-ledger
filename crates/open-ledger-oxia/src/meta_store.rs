@@ -95,15 +95,32 @@ impl<C: CoordStore> OxiaMetaStore<C> {
         mut meta: LedgerMeta,
         expect: PutExpect,
         old: Option<&LedgerMeta>,
+        key: &str,
     ) -> Result<LedgerMeta> {
         let bytes = encode_meta(&meta)?;
         let version = self
             .coord
-            .put(&keys::ledger_key(ledger_id), &bytes, expect, false)
+            .put(key, &bytes, expect, false)
             .map_err(|e| remap_put(e, ledger_id, expect))?;
         meta.meta_version = version_u64(version)?;
         self.sync_bookie_index(old, Some(&meta))?;
         Ok(meta)
+    }
+
+    /// Resolve the Oxia key that holds meta for `ledger_id` (canonical or OM WireMeta).
+    fn resolve_ledger_rec(&self, ledger_id: u64) -> Result<(String, crate::coord::KvRecord)> {
+        match self.coord.get(&keys::ledger_key(ledger_id)) {
+            Ok(rec) => Ok((keys::ledger_key(ledger_id), rec)),
+            Err(Error::NotFound(_)) => {
+                let key = keys::om_wire_ledger_key(ledger_id);
+                let rec = self
+                    .coord
+                    .get(&key)
+                    .map_err(|e| remap_not_found(e, ledger_id))?;
+                Ok((key, rec))
+            }
+            Err(e) => Err(remap_not_found(e, ledger_id)),
+        }
     }
 
     /// Advance `/open-ledger/seq/ledger_id` so the next allocate is `> id`.
@@ -231,10 +248,7 @@ impl<C: CoordStore> OxiaMetaStore<C> {
 
 impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
     fn get(&self, ledger_id: u64) -> Result<LedgerMeta> {
-        let rec = self
-            .coord
-            .get(&keys::ledger_key(ledger_id))
-            .map_err(|e| remap_not_found(e, ledger_id))?;
+        let (_key, rec) = self.resolve_ledger_rec(ledger_id)?;
         let mut meta: LedgerMeta = decode_meta(&rec.value)?;
         meta.ledger_id = ledger_id;
         meta.meta_version = version_u64(rec.version_id)?;
@@ -245,21 +259,31 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
         let ledger_id = meta.ledger_id;
         let mut stored = meta;
         stored.meta_version = 0;
-        let out = self.put_meta(ledger_id, stored, PutExpect::NotExists, None)?;
+        let out = self.put_meta(
+            ledger_id,
+            stored,
+            PutExpect::NotExists,
+            None,
+            &keys::ledger_key(ledger_id),
+        )?;
         self.bump_seq_at_least(ledger_id)?;
         Ok(out)
     }
 
     fn compare_and_swap(&self, expected_version: u64, meta: LedgerMeta) -> Result<LedgerMeta> {
         let ledger_id = meta.ledger_id;
-        let old = self.get(ledger_id)?;
+        let (key, rec) = self.resolve_ledger_rec(ledger_id)?;
+        let mut old: LedgerMeta = decode_meta(&rec.value)?;
+        old.ledger_id = ledger_id;
+        old.meta_version = version_u64(rec.version_id)?;
         if old.meta_version != expected_version {
             return Err(Error::VersionConflict(ledger_id));
         }
         let expected = version_i64(expected_version)?;
         let mut stored = meta;
         stored.meta_version = expected_version;
-        self.put_meta(ledger_id, stored, PutExpect::Version(expected), Some(&old))
+        // CAS back to the same key (canonical `ledgers/` or legacy OM `led/`).
+        self.put_meta(ledger_id, stored, PutExpect::Version(expected), Some(&old), &key)
     }
 
     fn allocate_ledger_id(&self) -> Result<u64> {
@@ -272,16 +296,22 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
     }
 
     fn list_ledger_ids(&self) -> Result<Vec<u64>> {
-        let recs = self
-            .coord
-            .range_scan(keys::ledgers_prefix(), keys::ledgers_prefix_end())?;
-        let mut ids = Vec::with_capacity(recs.len());
-        for rec in recs {
-            if let Some(id) = keys::parse_ledger_id_suffix(&rec.key, keys::ledgers_prefix()) {
-                ids.push(id);
+        let mut ids = Vec::new();
+        for (prefix, end) in [
+            (keys::ledgers_prefix(), keys::ledgers_prefix_end()),
+            (
+                keys::om_wire_ledgers_prefix(),
+                keys::om_wire_ledgers_prefix_end(),
+            ),
+        ] {
+            for rec in self.coord.range_scan(prefix, end)? {
+                if let Some(id) = keys::parse_ledger_id_suffix(&rec.key, prefix) {
+                    ids.push(id);
+                }
             }
         }
         ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
@@ -291,9 +321,13 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
             Err(Error::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        self.coord
-            .delete(&keys::ledger_key(ledger_id), None)
-            .map_err(|e| remap_not_found(e, ledger_id))?;
+        // Delete whichever key exists (canonical and/or legacy OM WireMeta).
+        for key in [keys::ledger_key(ledger_id), keys::om_wire_ledger_key(ledger_id)] {
+            match self.coord.delete(&key, None) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         if let Some(meta) = old.as_ref() {
             self.sync_bookie_index(Some(meta), None)?;
         }
@@ -316,7 +350,77 @@ fn encode_meta(meta: &LedgerMeta) -> Result<Vec<u8>> {
 }
 
 fn decode_meta(bytes: &[u8]) -> Result<LedgerMeta> {
-    serde_json::from_slice(bytes).map_err(|e| Error::Codec(format!("ledger meta json: {e}")))
+    match serde_json::from_slice::<LedgerMeta>(bytes) {
+        Ok(meta) => Ok(meta),
+        Err(native_err) => decode_om_wire_meta(bytes).map_err(|om_err| {
+            Error::Codec(format!(
+                "ledger meta json: native={native_err}; om-wire={om_err}"
+            ))
+        }),
+    }
+}
+
+/// Flat WireMeta historically written by open-message brokers under `/open-ledger/led/`.
+#[derive(serde::Deserialize)]
+struct OmWireMeta {
+    ledger_id: u64,
+    e: u32,
+    qw: u32,
+    qa: u32,
+    state: String,
+    last_entry_id: i64,
+    fragments: Vec<OmWireFragment>,
+    master_key_b64: String,
+    #[serde(default)]
+    meta_version: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct OmWireFragment {
+    first_entry_id: u64,
+    ensemble: Vec<String>,
+}
+
+fn decode_om_wire_meta(bytes: &[u8]) -> Result<LedgerMeta> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use open_ledger::{Fragment, MetaState, Quorum};
+
+    let wire: OmWireMeta = serde_json::from_slice(bytes)
+        .map_err(|e| Error::Codec(format!("om wire meta json: {e}")))?;
+    let state = match wire.state.as_str() {
+        "OPEN" | "Open" => MetaState::Open,
+        "IN_RECOVERY" | "InRecovery" => MetaState::InRecovery,
+        "CLOSED" | "Closed" => MetaState::Closed,
+        other => {
+            return Err(Error::Codec(format!("om wire meta unknown state {other}")));
+        }
+    };
+    let master_key = B64
+        .decode(wire.master_key_b64.as_bytes())
+        .map_err(|e| Error::Codec(format!("om wire meta master key: {e}")))?;
+    Ok(LedgerMeta {
+        ledger_id: wire.ledger_id,
+        quorum: Quorum {
+            e: wire.e,
+            qw: wire.qw,
+            qa: wire.qa,
+        },
+        state,
+        last_entry_id: wire.last_entry_id,
+        fragments: wire
+            .fragments
+            .into_iter()
+            .map(|f| Fragment {
+                first_entry_id: f.first_entry_id,
+                ensemble: f.ensemble,
+            })
+            .collect(),
+        master_key,
+        meta_version: wire.meta_version,
+        offload_location: None,
+        created_at_ms: None,
+        orphan_marked: None,
+    })
 }
 
 fn decode_seq(bytes: &[u8]) -> Result<u64> {

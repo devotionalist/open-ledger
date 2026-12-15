@@ -29,6 +29,24 @@ pub fn ledgers_prefix_end() -> &'static str {
     "/open-ledger/ledgers/~"
 }
 
+/// Legacy open-message WireMeta key: `/open-ledger/led/{id}`.
+///
+/// Brokers historically wrote flat WireMeta JSON here; AutoRecovery must still
+/// discover and CAS those rows until producers write [`ledger_key`] only.
+pub fn om_wire_ledger_key(ledger_id: LedgerId) -> String {
+    format!("{ROOT}/led/{ledger_id}")
+}
+
+/// Inclusive start of the legacy OM WireMeta ledger range.
+pub fn om_wire_ledgers_prefix() -> &'static str {
+    "/open-ledger/led/"
+}
+
+/// Exclusive end of the legacy OM WireMeta ledger range.
+pub fn om_wire_ledgers_prefix_end() -> &'static str {
+    "/open-ledger/led/~"
+}
+
 /// Bookie registry key (ephemeral): `/open-ledger/bookies/{id}`.
 pub fn bookie_key(bookie_id: &str) -> String {
     format!("{ROOT}/bookies/{bookie_id}")

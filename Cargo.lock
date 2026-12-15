@@ -1052,6 +1052,7 @@ dependencies = [
 name = "open-ledger-oxia"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "clap",
  "compio",

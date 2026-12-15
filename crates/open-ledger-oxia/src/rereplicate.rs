@@ -11,10 +11,16 @@ use crate::task::RereplicateTask;
 /// Entries fetched per `read_entries` while copying a fragment.
 const COPY_READ_BATCH: usize = 64;
 
-/// Copy missing-bookie fragments onto `local` and CAS ensemble ids.
+/// Copy missing-bookie fragments onto `local` and CAS ensemble ids (or repair in place).
 ///
 /// Used by unit tests and as the bookie-agnostic core of AutoRecovery.
-/// Returns `Ok(true)` when the ledger no longer lists `task.missing_bookie`.
+///
+/// Spare path (`local_bookie_id != missing`): copy then CAS-replace the slot.
+/// In-place path (`local_bookie_id == missing`): copy onto the returned bookie
+/// and keep the ensemble membership unchanged.
+///
+/// Returns `Ok(true)` when spare ensemble no longer lists missing, or inplace
+/// copy finished for all fragments that listed the missing bookie.
 pub fn rereplicate_task(
     metas: &dyn LedgerMetaStore,
     task: &RereplicateTask,
@@ -25,18 +31,24 @@ pub fn rereplicate_task(
     entry_interval: Duration,
     mut byte_budget: Option<usize>,
 ) -> Result<bool> {
+    let inplace = local_bookie_id == task.missing_bookie;
     let mut meta = metas.get(task.ledger_id)?;
     // Ensure local storage exists (idempotent; same master key).
     local.create_ledger(task.ledger_id, &meta.master_key)?;
     let mut changed = false;
+    let mut touched = false;
 
     for frag_idx in 0..meta.fragments.len() {
         let ensemble = &meta.fragments[frag_idx].ensemble;
-        if !ensemble.iter().any(|b| b == &task.missing_bookie)
-            || ensemble.iter().any(|b| b == local_bookie_id)
-        {
+        let has_missing = ensemble.iter().any(|b| b == &task.missing_bookie);
+        if !has_missing {
             continue;
         }
+        // Spare: skip if local already in ensemble. In-place: local == missing.
+        if !inplace && ensemble.iter().any(|b| b == local_bookie_id) {
+            continue;
+        }
+        touched = true;
 
         let is_last = frag_idx + 1 == meta.fragments.len();
         if meta.state == MetaState::Open && is_last {
@@ -63,6 +75,11 @@ pub fn rereplicate_task(
             return Ok(false);
         }
 
+        if inplace {
+            changed = true;
+            continue;
+        }
+
         meta = metas.get(task.ledger_id)?;
         let mut next = meta.clone();
         for bookie in &mut next.fragments[frag_idx].ensemble {
@@ -80,6 +97,9 @@ pub fn rereplicate_task(
         }
     }
 
+    if inplace {
+        return Ok(changed || !touched);
+    }
     Ok(changed && !ledger_still_missing(&meta, &task.missing_bookie))
 }
 
@@ -377,5 +397,69 @@ mod tests {
         assert!(b3.read_entry(2, 0).is_ok());
         let meta = metas.get(2).unwrap();
         assert!(meta.fragments[0].ensemble.iter().any(|b| b == "b2"));
+    }
+
+    #[test]
+    fn repair_in_place_keeps_ensemble_and_restores_entries() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let b0 = MemoryBookie::new();
+        let b1 = MemoryBookie::new();
+        let b2 = MemoryBookie::new();
+        let map: HashMap<String, &dyn Bookie> = [
+            ("b0".into(), &b0 as &dyn Bookie),
+            ("b1".into(), &b1 as &dyn Bookie),
+            ("b2".into(), &b2 as &dyn Bookie),
+        ]
+        .into_iter()
+        .collect();
+
+        let meta = create_open_ledger(
+            &metas,
+            &map,
+            3,
+            Quorum { e: 3, qw: 3, qa: 2 },
+            vec!["b0".into(), "b1".into(), "b2".into()],
+            b"k",
+        )
+        .unwrap();
+        append_entry(&map, &meta, 0, -1, bytes::Bytes::from_static(b"e0")).unwrap();
+        append_entry(&map, &meta, 1, 0, bytes::Bytes::from_static(b"e1")).unwrap();
+        close_ledger(&metas, 3, 1).unwrap();
+
+        // Simulate wipe: empty local storage for b2 while ensemble still lists it.
+        let b2_empty = MemoryBookie::new();
+        let map_repair: HashMap<String, &dyn Bookie> = [
+            ("b0".into(), &b0 as &dyn Bookie),
+            ("b1".into(), &b1 as &dyn Bookie),
+            ("b2".into(), &b2_empty as &dyn Bookie),
+        ]
+        .into_iter()
+        .collect();
+
+        let task = RereplicateTask {
+            ledger_id: 3,
+            missing_bookie: "b2".into(),
+            from_entry_id: 0,
+            to_entry_id: -1,
+            attempts: 0,
+            not_before_unix: 0,
+        };
+        let done = rereplicate_task(
+            &metas,
+            &task,
+            "b2",
+            &b2_empty,
+            &map_repair,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        assert!(done);
+        let updated = metas.get(3).unwrap();
+        assert!(updated.fragments[0].ensemble.iter().any(|b| b == "b2"));
+        assert_eq!(b2_empty.read_entry(3, 0).unwrap().payload.as_ref(), b"e0");
+        assert_eq!(b2_empty.read_entry(3, 1).unwrap().payload.as_ref(), b"e1");
     }
 }

@@ -35,11 +35,35 @@ impl RereplicateTask {
     }
 }
 
-/// Enqueue or refresh a task (idempotent create/overwrite).
+/// Enqueue or refresh a task without resetting an in-flight recovery delay.
+///
+/// Purpose: Auditor may re-detect the same missing bookie on cold start; keep
+/// `not_before_unix` stable when the missing bookie is unchanged. If the stored
+/// task names a different missing bookie, replace it (same ledger can only track
+/// one under-replication target).
+///
+/// Steps:
+/// 1. If `/underreplicated/{ledger}` exists with the same `missing_bookie`, return Ok.
+/// 2. If it exists with a different `missing_bookie`, overwrite (`PutExpect::Any`).
+/// 3. If absent, create with `PutExpect::NotExists` (contended create → Ok).
 pub fn enqueue_task(coord: &dyn CoordStore, task: &RereplicateTask) -> Result<()> {
     let key = keys::underreplicated_key(task.ledger_id);
-    coord.put(&key, &task.to_bytes()?, PutExpect::Any, false)?;
-    Ok(())
+    match coord.get(&key) {
+        Ok(rec) => match RereplicateTask::from_bytes(&rec.value) {
+            Ok(existing) if existing.missing_bookie == task.missing_bookie => Ok(()),
+            _ => {
+                coord.put(&key, &task.to_bytes()?, PutExpect::Any, false)?;
+                Ok(())
+            }
+        },
+        Err(Error::NotFound(_)) => match coord.put(&key, &task.to_bytes()?, PutExpect::NotExists, false)
+        {
+            Ok(_) => Ok(()),
+            Err(Error::AlreadyExists(_)) | Err(Error::VersionConflict(_)) => Ok(()),
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    }
 }
 
 /// List all under-replicated tasks.

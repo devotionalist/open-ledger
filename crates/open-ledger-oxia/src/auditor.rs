@@ -75,6 +75,10 @@ impl<C: CoordStore + 'static> Auditor<C> {
                 loop {
                     if this.is_leader.load(Ordering::SeqCst) {
                         this.scan_once(&mut prev_alive);
+                    } else {
+                        // Drop scan memory so the next leadership term runs
+                        // cold-start ensemble gap detection (not only edges).
+                        prev_alive.clear();
                     }
                     thread::sleep(this.config.scan_interval);
                 }
@@ -86,16 +90,55 @@ impl<C: CoordStore + 'static> Auditor<C> {
         match self.registry.list_alive() {
             Ok(alive) => {
                 let now: HashSet<String> = alive.into_iter().map(|b| b.bookie_id).collect();
+                // Edge: bookie disappeared since the last successful scan.
                 for lost in prev_alive.difference(&now) {
                     info!(bookie_id = %lost, "auditor detected lost bookie");
                     if let Err(err) = self.on_bookie_lost(lost) {
                         warn!(%err, bookie_id = %lost, "enqueue underreplicated failed");
                     }
                 }
+                // Cold start / leader takeover: `prev_alive` is empty, so the
+                // edge path never fires for a bookie that was already gone.
+                // Scan ledger ensembles for members not in the alive set once.
+                if prev_alive.is_empty() {
+                    if let Err(err) = self.enqueue_absent_ensemble_bookies(&now) {
+                        warn!(%err, "cold-start underreplicated scan failed");
+                    }
+                }
                 *prev_alive = now;
             }
             Err(err) => warn!(%err, "auditor list_alive failed"),
         }
+    }
+
+    /// Enqueue under-replicated tasks for ensemble members absent from `alive`.
+    ///
+    /// Purpose: After auditor leadership moves (or process restart), recover
+    /// tasks for bookies that were lost before this leader's first scan.
+    ///
+    /// Steps:
+    /// 1. Scan all ledger metas.
+    /// 2. Collect ensemble bookie ids not present in `alive`.
+    /// 3. Call [`Self::on_bookie_lost`] once per missing id (enqueue is idempotent).
+    fn enqueue_absent_ensemble_bookies(&self, alive: &HashSet<String>) -> Result<()> {
+        let mut missing: HashSet<String> = HashSet::new();
+        for meta in self.scan_ledgers()? {
+            for frag in &meta.fragments {
+                for bookie_id in &frag.ensemble {
+                    if !alive.contains(bookie_id) {
+                        missing.insert(bookie_id.clone());
+                    }
+                }
+            }
+        }
+        for lost in missing {
+            info!(
+                bookie_id = %lost,
+                "auditor cold-start: ensemble bookie not alive"
+            );
+            self.on_bookie_lost(&lost)?;
+        }
+        Ok(())
     }
 
     fn on_bookie_lost(&self, missing: &str) -> Result<()> {
@@ -130,8 +173,17 @@ impl<C: CoordStore + 'static> Auditor<C> {
         Ok(())
     }
 
-    /// Prefer bookie→ledger index; if that range is empty, scan all ledger metas
-    /// (legacy rows created before the index existed; also the true-empty case).
+    /// Prefer bookie→ledger index, then **merge** a full ledger-meta scan.
+    ///
+    /// Purpose: Index rows are maintained by native OxiaMetaStore CAS. open-message
+    /// historically wrote WireMeta under `/open-ledger/led/` without index updates;
+    /// returning only a non-empty index would miss those ledgers.
+    ///
+    /// Steps:
+    /// 1. Range-scan `/idx/by-bookie/{id}/` for indexed ledger ids.
+    /// 2. Scan all ledger metas (canonical + OM WireMeta) and keep those whose
+    ///    ensemble lists `bookie_id`.
+    /// 3. Sort + dedup and return the union.
     fn ledgers_for_bookie(&self, bookie_id: &str) -> Result<Vec<u64>> {
         let prefix = keys::bookie_ledgers_prefix(bookie_id);
         let end = keys::bookie_ledgers_prefix_end(bookie_id);
@@ -141,22 +193,24 @@ impl<C: CoordStore + 'static> Auditor<C> {
             .into_iter()
             .filter_map(|rec| keys::parse_ledger_id_suffix(&rec.key, &prefix))
             .collect();
-        if !ids.is_empty() {
-            ids.sort_unstable();
-            ids.dedup();
-            return Ok(ids);
+        for meta in self.scan_ledgers()? {
+            if ledger_uses_bookie(&meta, bookie_id) {
+                ids.push(meta.ledger_id);
+            }
         }
-        // Legacy fallback.
-        Ok(self
-            .scan_ledgers()?
-            .into_iter()
-            .filter(|meta| ledger_uses_bookie(meta, bookie_id))
-            .map(|meta| meta.ledger_id)
-            .collect())
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 
     fn load_ledger(&self, ledger_id: u64) -> Result<LedgerMeta> {
-        let rec = self.coord.get(&keys::ledger_key(ledger_id))?;
+        let rec = match self.coord.get(&keys::ledger_key(ledger_id)) {
+            Ok(rec) => rec,
+            Err(open_ledger::Error::NotFound(_)) => {
+                self.coord.get(&keys::om_wire_ledger_key(ledger_id))?
+            }
+            Err(err) => return Err(err),
+        };
         let mut meta = decode_ledger_meta(&rec.value)?;
         meta.ledger_id = ledger_id;
         apply_meta_version(&mut meta, rec.version_id);
@@ -164,17 +218,22 @@ impl<C: CoordStore + 'static> Auditor<C> {
     }
 
     fn scan_ledgers(&self) -> Result<Vec<LedgerMeta>> {
-        let recs = self
-            .coord
-            .range_scan(keys::ledgers_prefix(), keys::ledgers_prefix_end())?;
         let mut out = Vec::new();
-        for rec in recs {
-            match decode_ledger_meta(&rec.value) {
-                Ok(mut meta) => {
-                    apply_meta_version(&mut meta, rec.version_id);
-                    out.push(meta);
+        for (prefix, end) in [
+            (keys::ledgers_prefix(), keys::ledgers_prefix_end()),
+            (
+                keys::om_wire_ledgers_prefix(),
+                keys::om_wire_ledgers_prefix_end(),
+            ),
+        ] {
+            for rec in self.coord.range_scan(prefix, end)? {
+                match decode_ledger_meta(&rec.value) {
+                    Ok(mut meta) => {
+                        apply_meta_version(&mut meta, rec.version_id);
+                        out.push(meta);
+                    }
+                    Err(err) => warn!(%err, key = %rec.key, "skip bad ledger meta"),
                 }
-                Err(err) => warn!(%err, key = %rec.key, "skip bad ledger meta"),
             }
         }
         Ok(out)
@@ -182,8 +241,76 @@ impl<C: CoordStore + 'static> Auditor<C> {
 }
 
 fn decode_ledger_meta(value: &[u8]) -> Result<LedgerMeta> {
-    serde_json::from_slice(value)
-        .map_err(|e| open_ledger::Error::Codec(format!("ledger meta json: {e}")))
+    // Prefer native open-ledger JSON; fall back to open-message WireMeta
+    // (same decoder as OxiaMetaStore).
+    match serde_json::from_slice::<LedgerMeta>(value) {
+        Ok(meta) => Ok(meta),
+        Err(_) => decode_om_wire_meta_bytes(value),
+    }
+}
+
+fn decode_om_wire_meta_bytes(value: &[u8]) -> Result<LedgerMeta> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use open_ledger::{Fragment, MetaState, Quorum};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct OmWireMeta {
+        ledger_id: u64,
+        e: u32,
+        qw: u32,
+        qa: u32,
+        state: String,
+        last_entry_id: i64,
+        fragments: Vec<OmWireFragment>,
+        master_key_b64: String,
+        #[serde(default)]
+        meta_version: u64,
+    }
+    #[derive(Deserialize)]
+    struct OmWireFragment {
+        first_entry_id: u64,
+        ensemble: Vec<String>,
+    }
+
+    let wire: OmWireMeta = serde_json::from_slice(value)
+        .map_err(|e| open_ledger::Error::Codec(format!("om wire meta json: {e}")))?;
+    let state = match wire.state.as_str() {
+        "OPEN" | "Open" => MetaState::Open,
+        "IN_RECOVERY" | "InRecovery" => MetaState::InRecovery,
+        "CLOSED" | "Closed" => MetaState::Closed,
+        other => {
+            return Err(open_ledger::Error::Codec(format!(
+                "om wire meta unknown state {other}"
+            )));
+        }
+    };
+    let master_key = B64
+        .decode(wire.master_key_b64.as_bytes())
+        .map_err(|e| open_ledger::Error::Codec(format!("om wire meta master key: {e}")))?;
+    Ok(LedgerMeta {
+        ledger_id: wire.ledger_id,
+        quorum: Quorum {
+            e: wire.e,
+            qw: wire.qw,
+            qa: wire.qa,
+        },
+        state,
+        last_entry_id: wire.last_entry_id,
+        fragments: wire
+            .fragments
+            .into_iter()
+            .map(|f| Fragment {
+                first_entry_id: f.first_entry_id,
+                ensemble: f.ensemble,
+            })
+            .collect(),
+        master_key,
+        meta_version: wire.meta_version,
+        offload_location: None,
+        created_at_ms: None,
+        orphan_marked: None,
+    })
 }
 
 fn apply_meta_version(meta: &mut LedgerMeta, version_id: i64) {
@@ -250,5 +377,46 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].missing_bookie, "b1");
         assert_eq!(tasks[0].ledger_id, 1);
+    }
+
+    #[test]
+    fn cold_start_enqueues_absent_ensemble_bookie() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta = open_ledger::LedgerMeta::new_open(
+            2,
+            Quorum { e: 3, qw: 3, qa: 2 },
+            vec!["b0".into(), "b1".into(), "b2".into()],
+            b"k",
+        )
+        .unwrap();
+        metas.create(meta).unwrap();
+
+        let reg = BookieRegistry::new(Arc::clone(&coord));
+        // Only b0/b1 alive — b2 already missing before this leader's first scan.
+        for id in ["b0", "b1"] {
+            reg.register(&BookieInfo {
+                bookie_id: id.into(),
+                address: format!("{id}:3181"),
+            })
+            .unwrap();
+        }
+
+        let leader = Arc::new(AtomicBool::new(true));
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            leader,
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                ..AuditorConfig::default()
+            },
+        );
+        let mut prev = HashSet::new();
+        auditor.scan_once(&mut prev);
+        let tasks = crate::task::list_tasks(coord.as_ref()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].missing_bookie, "b2");
+        assert_eq!(tasks[0].ledger_id, 2);
     }
 }
