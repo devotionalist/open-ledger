@@ -60,6 +60,14 @@ spec:
           args:
             - --data-dir=/data
             - --bookie-id=$(POD_NAME)
+            # 16 write workers: larger pools (64) flooded virtiofs fsync and hurt QPS.
+            - --work-pool-write-size=16
+            - --work-pool-read-size=8
+            # Group-commit: under pipeline load, coalesce waiters into one fdatasync.
+            - --journal-batch-ms=5
+            - --journal-batch-max=64
+            - --entries-batch-ms=5
+            - --entries-batch-max=64
           env:
             - name: POD_NAME
               valueFrom:
@@ -97,10 +105,11 @@ spec:
             failureThreshold: 6
           resources:
             requests:
-              cpu: 50m
-              memory: 128Mi
+              cpu: "250m"
+              memory: 256Mi
             limits:
-              memory: 512Mi
+              cpu: "2"
+              memory: 1Gi
         - name: autorecovery
           image: docker.io/library/openledger-autorecovery:local
           imagePullPolicy: Never
@@ -141,9 +150,10 @@ spec:
             periodSeconds: 10
           resources:
             requests:
-              cpu: 50m
+              cpu: 100m
               memory: 64Mi
             limits:
+              cpu: "500m"
               memory: 256Mi
   volumeClaimTemplates:
     - metadata:
