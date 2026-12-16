@@ -64,9 +64,11 @@ spec:
             - --work-pool-write-size=16
             - --work-pool-read-size=8
             # Group-commit: under pipeline load, coalesce waiters into one fdatasync.
+            # Journal: 5ms + solo-only quiet in code (multi-waiter holds to deadline).
+            # Entries: longer window — async to Qa but contended with journal on same disk.
             - --journal-batch-ms=5
             - --journal-batch-max=64
-            - --entries-batch-ms=5
+            - --entries-batch-ms=50
             - --entries-batch-max=64
           env:
             - name: POD_NAME
@@ -77,9 +79,9 @@ spec:
               value: info
             - name: RUST_LOG_FORMAT
               value: json
-            # Colima virtiofs: linked io_uring WRITE+FSYNC can stall the journal flusher.
+            # PVC is local-path on /dev/vdb1 (not virtiofs); enable linked WRITE+FSYNC.
             - name: OPENLEDGER_IO_URING
-              value: "0"
+              value: "1"
           ports:
             - name: bookie
               containerPort: 3181

@@ -181,7 +181,7 @@ impl EntriesShared {
     /// Dedicated flusher: coalesce up to delay / max_records after dirty paths appear.
     fn flush_loop(&self) {
         loop {
-            let (paths, sync_to, waiters) = {
+            let (paths, sync_to, batch_len) = {
                 let mut st = self.force.lock().expect("entries force");
                 loop {
                     if st.shutdown && st.dirty.is_empty() && st.forced_ticket >= st.next_ticket {
@@ -193,7 +193,7 @@ impl EntriesShared {
                     st = self.cv.wait(st).expect("entries cv");
                 }
 
-                // Prefer dirty-path count: add ack no longer waits, so `waiters` stays 0.
+                // Prefer dirty-path count: add ack no longer waits, so ticket waiters stay 0.
                 st = coalesce_group_commit(
                     &self.cv,
                     st,
@@ -204,10 +204,11 @@ impl EntriesShared {
                     |s| s.next_ticket as usize,
                 );
 
-                let waiters = st.waiters as u64;
                 let paths: Vec<PathBuf> = st.dirty.drain().collect();
+                // Metric is batch depth (dirty paths in this force), not ack tickets.
+                let batch_len = paths.len() as u64;
                 let sync_to = st.next_ticket;
-                (paths, sync_to, waiters)
+                (paths, sync_to, batch_len)
             };
 
             let sync_res = self.fds.sync_entries_batch(&paths);
@@ -218,7 +219,7 @@ impl EntriesShared {
                     Ok(()) => {
                         st.forced_ticket = sync_to;
                         self.force_total.fetch_add(1, Ordering::Relaxed);
-                        self.force_waiters_sum.fetch_add(waiters, Ordering::Relaxed);
+                        self.force_waiters_sum.fetch_add(batch_len, Ordering::Relaxed);
                         let caught_up =
                             st.dirty.is_empty() && st.forced_ticket >= st.next_ticket;
                         if caught_up {

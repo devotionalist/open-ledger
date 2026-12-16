@@ -26,10 +26,24 @@ pub(crate) trait HasGroupCommitFlags {
     fn is_shutdown(&self) -> bool;
 }
 
-/// Coalesce until `max_records`, `max_delay`, kick/shutdown, or a quiet slice with no new work.
+/// Solo-only quiet: flush after a ~1ms pause when exactly one waiter is pending.
 ///
-/// Under load, waiters keep arriving and we hold until the deadline / cap. When arrivals
-/// pause for ~1ms (or the remaining delay), flush early to cut thin-batch p99.
+/// Once two or more waiters share the force queue, ignore quiet pauses and hold
+/// until `max_delay` / `max_records` so concurrent AddEntry storms amortize one
+/// durable sync. Allowing quiet below `max_records/4` still let under-load
+/// batches quiet-exit around ~6 and capped produce QPS.
+fn quiet_flush_threshold(_max_records: usize) -> usize {
+    2
+}
+
+/// Coalesce until `max_records`, `max_delay`, kick/shutdown, or (solo only) a
+/// quiet slice with no new work.
+///
+/// Steps:
+/// 1. If kick / zero delay / already at cap / shutdown → return immediately.
+/// 2. Otherwise wait up to `max_delay`, waking on each arrival.
+/// 3. Solo waiter (`waiters < 2`) may quiet-flush after ~1ms with no new work.
+/// 4. Two or more waiters ignore quiet and hold until deadline or cap.
 pub(crate) fn coalesce_group_commit<'a, S>(
     cv: &Condvar,
     mut st: MutexGuard<'a, S>,
@@ -47,6 +61,7 @@ where
     }
     let deadline = Instant::now() + max_delay;
     let quiet = Duration::from_millis(1).min(max_delay);
+    let quiet_at = quiet_flush_threshold(max_records);
     let mut last_waiters = waiters(&st);
     let mut last_mark = work_mark(&st);
     while waiters(&st) < max_records && has_work(&st) && !st.is_shutdown() && !st.peek_kick() {
@@ -63,7 +78,7 @@ where
         }
         let w = waiters(&st);
         let mark = work_mark(&st);
-        if timed_out.timed_out() && w == last_waiters && mark == last_mark {
+        if timed_out.timed_out() && w == last_waiters && mark == last_mark && w < quiet_at {
             break;
         }
         last_waiters = w;
@@ -73,3 +88,67 @@ where
     st
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::thread;
+
+    struct Fake {
+        pending: usize,
+        kick: bool,
+        shutdown: bool,
+    }
+
+    impl HasGroupCommitFlags for Fake {
+        fn take_kick(&mut self) -> bool {
+            std::mem::take(&mut self.kick)
+        }
+        fn peek_kick(&self) -> bool {
+            self.kick
+        }
+        fn is_shutdown(&self) -> bool {
+            self.shutdown
+        }
+    }
+
+    #[test]
+    fn quiet_threshold_is_solo_only() {
+        assert_eq!(quiet_flush_threshold(64), 2);
+        assert_eq!(quiet_flush_threshold(4), 2);
+        assert_eq!(quiet_flush_threshold(1), 2);
+    }
+
+    #[test]
+    fn multi_waiter_batch_ignores_quiet_until_deadline() {
+        let cv = Condvar::new();
+        let state = Mutex::new(Fake {
+            // Two waiters: above solo quiet threshold.
+            pending: 2,
+            kick: false,
+            shutdown: false,
+        });
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let st = state.lock().unwrap();
+                let st = coalesce_group_commit(
+                    &cv,
+                    st,
+                    Duration::from_millis(30),
+                    64,
+                    |s| s.pending,
+                    |s| s.pending > 0,
+                    |s| s.pending,
+                );
+                drop(st);
+            });
+        });
+        // Must have waited near max_delay (not ~1ms quiet).
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "multi-waiter batch quiet-exited early: {:?}",
+            started.elapsed()
+        );
+    }
+}

@@ -849,7 +849,7 @@ impl JournalShared {
     /// Dedicated flusher: drain pending appends in a batch, then one `sync_data`.
     fn flush_loop(&self) {
         loop {
-            let (batch, waiters) = {
+            let (batch, batch_len) = {
                 let mut st = self.force.lock().expect("journal force");
                 loop {
                     if st.shutdown && st.pending.is_empty() && st.written_off <= st.forced_off {
@@ -873,9 +873,10 @@ impl JournalShared {
                     |s| s.pending.len(),
                 );
 
-                let waiters = st.waiters as u64;
                 let batch: Vec<Arc<JournalAppendReq>> = st.pending.drain(..).collect();
-                (batch, waiters)
+                // Metric is batch depth (records in this force), not outstanding tickets.
+                let batch_len = batch.len() as u64;
+                (batch, batch_len)
             };
 
             // Lock order: file then force (same as rotate). Coalesced write +
@@ -887,7 +888,7 @@ impl JournalShared {
                 Ok(ends) => {
                     st.forced_off = st.written_off.max(st.forced_off);
                     self.force_total.fetch_add(1, Ordering::Relaxed);
-                    self.force_waiters_sum.fetch_add(waiters, Ordering::Relaxed);
+                    self.force_waiters_sum.fetch_add(batch_len, Ordering::Relaxed);
                     finish_append_batch(batch, Ok(ends));
                 }
                 Err(e) => {
