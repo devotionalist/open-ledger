@@ -47,7 +47,7 @@ pub use meta_store::OxiaMetaStore;
 pub use observe::{noop_observer, ArObserver, NoopObserver, SharedObserver};
 pub use openkv_bridge::{OpenKvCoord, OpenKvOptions};
 pub use oxia_bridge::OxiaCoord;
-pub use registry::{BookieInfo, BookieRegistry};
+pub use registry::{bookie_state, BookieInfo, BookieRegistry};
 pub use rereplicate::rereplicate_task;
 pub use task::{delete_task, enqueue_task, list_tasks, try_lock, unlock, RereplicateTask};
 pub use worker::{ReplicationWorker, WorkerConfig};

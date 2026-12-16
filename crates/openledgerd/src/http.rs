@@ -28,7 +28,38 @@ struct StatusJson {
     journal_bytes: u64,
     ledger_count: usize,
     fenced_count: usize,
+    /// Free bytes on the data volume (best-effort; omitted if unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_free_bytes: Option<u64>,
+    /// Total bytes on the data volume (best-effort).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_total_bytes: Option<u64>,
     ledgers: Vec<LedgerJson>,
+}
+
+/// Data-volume free/total via `statvfs` (Unix). Used by AR registry watermarks.
+fn disk_usage(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let c = CString::new(path.to_str()?).ok()?;
+        // SAFETY: path is a valid C string; statvfs fills the provided struct.
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut s) != 0 {
+                return None;
+            }
+            let frsize = s.f_frsize as u64;
+            let free = s.f_bavail as u64 * frsize;
+            let total = s.f_blocks as u64 * frsize;
+            Some((free, total))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 #[derive(Serialize)]
@@ -94,12 +125,18 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 async fn api_status(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.bookie.admin_snapshot(MAX_LEDGERS);
     state.metrics.refresh_gauges(&snap);
+    let (disk_free_bytes, disk_total_bytes) = match disk_usage(state.bookie.data_dir()) {
+        Some((f, t)) => (Some(f), Some(t)),
+        None => (None, None),
+    };
     Json(StatusJson {
         bookie_id: snap.bookie_id,
         data_dir: state.bookie.data_dir().display().to_string(),
         journal_bytes: snap.journal_len,
         ledger_count: snap.ledger_count,
         fenced_count: snap.fenced_count,
+        disk_free_bytes,
+        disk_total_bytes,
         ledgers: snap
             .ledgers
             .into_iter()

@@ -355,11 +355,8 @@ mod tests {
 
         let reg = BookieRegistry::new(Arc::clone(&coord));
         for id in ["b0", "b1", "b2"] {
-            reg.register(&BookieInfo {
-                bookie_id: id.into(),
-                address: format!("{id}:3181"),
-            })
-            .unwrap();
+            reg.register(&BookieInfo::new(id, format!("{id}:3181")))
+                .unwrap();
         }
 
         let leader = Arc::new(AtomicBool::new(true));
@@ -395,11 +392,8 @@ mod tests {
         let reg = BookieRegistry::new(Arc::clone(&coord));
         // Only b0/b1 alive — b2 already missing before this leader's first scan.
         for id in ["b0", "b1"] {
-            reg.register(&BookieInfo {
-                bookie_id: id.into(),
-                address: format!("{id}:3181"),
-            })
-            .unwrap();
+            reg.register(&BookieInfo::new(id, format!("{id}:3181")))
+                .unwrap();
         }
 
         let leader = Arc::new(AtomicBool::new(true));

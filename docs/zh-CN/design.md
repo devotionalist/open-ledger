@@ -268,7 +268,7 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 
 | 组件 | 行为 |
 |---|---|
-| Bookie registry | 每个 sidecar 写 ephemeral `/open-ledger/bookies/{id}` |
+| Bookie registry | 每个 sidecar 写 ephemeral `/open-ledger/bookies/{id}`（含 `state`/`disk_usage_pct`/`isolation`）；Create 只选 Writable；读可含 Readonly |
 | Auditor election | ephemeral `/open-ledger/election/auditor`；仅 leader 扫丢 bookie |
 | Bookie→ledger 索引 | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}`，meta create/CAS/delete 维护；Auditor 优先用索引（空则回退全量 `/ledgers` 扫描） |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`；`lostBookieRecoveryDelay` 后再处理 |

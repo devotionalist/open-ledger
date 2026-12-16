@@ -71,6 +71,14 @@ struct BookieRow {
     bookie_id: String,
     /// Reachable gRPC address advertised by the bookie.
     address: String,
+    /// Writable / Readonly.
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    isolation_groups: Vec<String>,
 }
 
 /// One under-replicated recovery task from the coordination queue.
@@ -246,6 +254,10 @@ fn refresh_snapshot(coord: &Arc<AnyCoord>) -> open_ledger::Result<ClusterSnapsho
             .map(|b| BookieRow {
                 bookie_id: b.bookie_id,
                 address: b.address,
+                state: b.state,
+                disk_free_bytes: b.disk_free_bytes,
+                disk_total_bytes: b.disk_total_bytes,
+                isolation_groups: b.isolation_groups,
             })
             .collect(),
         ledgers,

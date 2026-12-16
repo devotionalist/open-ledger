@@ -36,7 +36,7 @@ metadata:
     app: bookie
 spec:
   serviceName: bookie
-  replicas: 3
+  replicas: 4
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -120,7 +120,9 @@ spec:
             - --bookie-id=$(POD_NAME)
             - --bookie-address=$(POD_NAME).bookie.open-ledger.svc.cluster.local:3181
             - --local-bookie-addr=127.0.0.1:3181
+            - --local-bookie-http=127.0.0.1:3182
             - --http=0.0.0.0:3183
+            # Optional: --readonly / --isolation-groups=g1 / --disk-full-pct=95
             - --lost-bookie-delay-secs=15
             - --open-ledger-grace-secs=5
             - --worker-max-tasks-per-tick=4

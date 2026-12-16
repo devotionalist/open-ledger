@@ -266,7 +266,7 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 
 | Component | Behavior |
 |---|---|
-| Bookie registry | Each sidecar writes ephemeral `/open-ledger/bookies/{id}` |
+| Bookie registry | Each sidecar writes ephemeral `/open-ledger/bookies/{id}` JSON: `bookie_id`, `address`, `state` (`Writable`/`Readonly`), optional `disk_*_bytes`, `isolation_groups[]`. Disk watermark / `--readonly` flips state; empty isolation = all groups. |
 | Auditor election | ephemeral `/open-ledger/election/auditor`; only the leader scans for lost bookies |
 | Bookie→ledger index | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` maintained on meta create/CAS/delete; Auditor prefers this over a full `/ledgers` scan (empty index ⇒ legacy full scan) |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`; process after `lostBookieRecoveryDelay` |

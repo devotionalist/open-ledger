@@ -1,14 +1,15 @@
 //! Colocated AutoRecovery: bookie registry heartbeat, auditor election,
 //! auditor scan, and a ReplicationWorker targeting the local bookie.
 
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use open_ledger_oxia::{
-    connect_coord, Auditor, AuditorConfig, AuditorElection, BookieInfo, BookieRegistry,
-    CoordBackend, ReplicationWorker, WorkerConfig,
+    bookie_state, connect_coord, Auditor, AuditorConfig, AuditorElection, BookieInfo,
+    BookieRegistry, CoordBackend, ReplicationWorker, WorkerConfig,
 };
 use tracing::{info, warn};
 
@@ -50,6 +51,22 @@ struct Args {
     /// Local bookie gRPC for recoveryAdd (in-pod loopback).
     #[arg(long, env = "LOCAL_BOOKIE_ADDR", default_value = "127.0.0.1:3181")]
     local_bookie_addr: String,
+
+    /// Local bookie HTTP admin for disk watermarks (in-pod).
+    #[arg(long, env = "LOCAL_BOOKIE_HTTP", default_value = "127.0.0.1:3182")]
+    local_bookie_http: String,
+
+    /// Force Readonly registration (ops drain / disk maintenance).
+    #[arg(long, env = "BOOKIE_READONLY", default_value_t = false)]
+    readonly: bool,
+
+    /// Comma-separated isolation groups (empty = all groups).
+    #[arg(long, env = "BOOKIE_ISOLATION_GROUPS", default_value = "")]
+    isolation_groups: String,
+
+    /// Mark Readonly when used disk ratio ≥ this percent (0 disables).
+    #[arg(long, env = "BOOKIE_DISK_FULL_PCT", default_value_t = 95)]
+    disk_full_pct: u8,
 
     /// Identity used for auditor election (defaults to bookie id).
     #[arg(long, env = "AUDITOR_IDENTITY")]
@@ -102,12 +119,22 @@ fn main() {
     let backend = CoordBackend::parse(&args.coord_backend).unwrap_or_else(|err| {
         panic!("{err}");
     });
+    let isolation_groups: Vec<String> = args
+        .isolation_groups
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     info!(
         coord_backend = ?backend,
         oxia = %args.oxia,
         openkv = %args.openkv,
         bookie_id = %args.bookie_id,
         bookie_address = %args.bookie_address,
+        readonly = args.readonly,
+        isolation_groups = ?isolation_groups,
+        disk_full_pct = args.disk_full_pct,
         http = %args.http,
         "starting openledger-autorecovery"
     );
@@ -126,14 +153,21 @@ fn main() {
         Arc::clone(&coord),
         Arc::clone(&observer),
     ));
-    let info = BookieInfo {
-        bookie_id: args.bookie_id.clone(),
-        address: args.bookie_address,
-    };
+    let mut info = BookieInfo::new(args.bookie_id.clone(), args.bookie_address.clone());
+    info.isolation_groups = isolation_groups;
+    if args.readonly {
+        info.state = bookie_state::READONLY.to_string();
+    }
+    let local_http = args.local_bookie_http.clone();
+    let force_ro = args.readonly;
+    let disk_full_pct = args.disk_full_pct;
+    refresh_from_bookie_http(&mut info, &local_http, force_ro, disk_full_pct);
     if let Err(err) = registry.register(&info) {
         warn!(%err, "initial bookie register failed");
     }
-    registry.spawn_heartbeat(info, heartbeat);
+    registry.spawn_heartbeat_with(info, heartbeat, move |info| {
+        refresh_from_bookie_http(info, &local_http, force_ro, disk_full_pct);
+    });
 
     let election = Arc::new(AuditorElection::with_observer(
         Arc::clone(&coord),
@@ -171,4 +205,59 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+/// Pull disk stats from openledgerd `/api/v1/status` and apply Readonly watermark.
+fn refresh_from_bookie_http(
+    info: &mut BookieInfo,
+    local_http: &str,
+    force_readonly: bool,
+    disk_full_pct: u8,
+) {
+    if let Some((free, total)) = fetch_disk_stats(local_http) {
+        info.disk_free_bytes = Some(free);
+        info.disk_total_bytes = Some(total);
+    }
+    if force_readonly {
+        info.state = bookie_state::READONLY.to_string();
+        return;
+    }
+    if disk_full_pct == 0 {
+        info.state = bookie_state::WRITABLE.to_string();
+        return;
+    }
+    if let Some(ratio) = info.disk_used_ratio() {
+        let pct = (ratio * 100.0).round() as u8;
+        if pct >= disk_full_pct {
+            if info.state != bookie_state::READONLY {
+                warn!(
+                    bookie_id = %info.bookie_id,
+                    used_pct = pct,
+                    threshold = disk_full_pct,
+                    "disk watermark: marking Readonly"
+                );
+            }
+            info.state = bookie_state::READONLY.to_string();
+            return;
+        }
+    }
+    info.state = bookie_state::WRITABLE.to_string();
+}
+
+fn fetch_disk_stats(host_port: &str) -> Option<(u64, u64)> {
+    let mut stream = TcpStream::connect(host_port).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /api/v1/status HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1)?;
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let free = v.get("disk_free_bytes")?.as_u64()?;
+    let total = v.get("disk_total_bytes")?.as_u64()?;
+    Some((free, total))
 }

@@ -306,11 +306,8 @@ mod tests {
 
         let reg = BookieRegistry::new(Arc::clone(&coord));
         for id in ["b0", "b1", "b3"] {
-            reg.register(&BookieInfo {
-                bookie_id: id.into(),
-                address: format!("{id}:3181"),
-            })
-            .unwrap();
+            reg.register(&BookieInfo::new(id, format!("{id}:3181")))
+                .unwrap();
         }
 
         let task = RereplicateTask {
