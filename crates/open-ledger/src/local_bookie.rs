@@ -531,8 +531,9 @@ impl LocalBookie {
     ///
     /// Call only with the matching [`PendingMutation`] from a successful
     /// `prepare_*` (after [`JournalTicket::wait`]). Journal is already the ack
-    /// durability boundary; this makes the mutation visible in ledger state and
-    /// advances checkpoint / GC so sealed journal bytes can be reclaimed.
+    /// durability boundary for AddEntry (gRPC may Finish before this returns);
+    /// this makes the mutation visible in ledger state and advances checkpoint /
+    /// GC so sealed journal bytes can be reclaimed.
     ///
     /// Steps:
     /// 1. Derive `[start_off, end_off)` from `end_off` and `pending.rec_len`.

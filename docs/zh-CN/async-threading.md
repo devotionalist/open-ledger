@@ -26,7 +26,7 @@ openledgerd BookieService (tonic async_trait)
 
 ## 服务端（`openledgerd`）
 
-- 实现：`crates/openledgerd/src/grpc.rs` — 变更 RPC 经 `react_write`：写池 **prepare**（编码 + journal submit）→ 等待池 **等 ticket + finish**（apply/persist/ckpt）。completer 在 prepare 返回前入队，避免取消导致 journal 已耐久却未 finish。写池线程不占用 `sync_data` 窗口。`ReadEntry` / `ReadEntries` 经 `react_read` 走独立读池。池用 `crossbeam_channel`（取任务不共享 `Mutex`）。大小：`--work-pool-write-size` / `--work-pool-read-size`（`0` = 自动 `2×CPU`，最少 4；等待池与写池同尺寸；`--work-pool-size` 为写池别名）。纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
+- 实现：`crates/openledgerd/src/grpc.rs` — 变更 RPC 经 `react_write`：写池 **prepare**（编码 + journal submit）→ 等待池 **等 ticket**；AddEntry 在 journal 耐久后 Finish，`finish_mutation` 后台执行；create/fence/LAC/delete 仍先 finish 再 Finish。completer 在 prepare 返回前入队，避免取消导致 journal 已耐久却未 finish。写池线程不占用 `sync_data` 窗口。`ReadEntry` / `ReadEntries` 经 `react_read` 走独立读池。池用 `crossbeam_channel`（取任务不共享 `Mutex`）。大小：`--work-pool-write-size` / `--work-pool-read-size`（`0` = 自动）。**进程 OS WorkPool 预算 = `max(2×CPU, 24)`**，写≈等≈`budget/3`、读=剩余；每池硬上限 `⌊budget/3⌋`（至少 2；`--work-pool-size` 为写池别名）。Tokio：`workers=1×CPU`，`max_blocking_threads=2×CPU`。纯内存 RPC（`IsFenced` / `ReadLastConfirmed` / `LastEntryId` / `ListEntries`）走 `react_cheap` 内联。
 - 默认监听 `:3181`；日志 `model=callback/async-reaction+work-pool`。
 - 热路径禁止在接收线程上同步 stub / 睡眠。
 - **优雅关机**：SIGTERM / SIGINT → `serve_with_shutdown` 停接新连接并排空进行中 RPC（最长 `--shutdown-grace-secs`，默认 25）→ `LocalBookie::flush` → 退出。k8s `terminationGracePeriodSeconds` 应大于该值。

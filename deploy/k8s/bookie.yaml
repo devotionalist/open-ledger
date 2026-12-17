@@ -60,13 +60,13 @@ spec:
           args:
             - --data-dir=/data
             - --bookie-id=$(POD_NAME)
-            # 16 write workers: larger pools (64) flooded virtiofs fsync and hurt QPS.
-            - --work-pool-write-size=16
-            - --work-pool-read-size=8
+            # OS WorkPools: 0 = auto split of max(2×CPU,24) budget (write≈wait≈budget/3).
+            - --work-pool-write-size=0
+            - --work-pool-read-size=0
             # Group-commit: under pipeline load, coalesce waiters into one fdatasync.
-            # Journal: 5ms + solo-only quiet in code (multi-waiter holds to deadline).
+            # Journal: 10ms max hold; quiet flush when arrivals pause (see flush_coalesce).
             # Entries: longer window — async to Qa but contended with journal on same disk.
-            - --journal-batch-ms=5
+            - --journal-batch-ms=10
             - --journal-batch-max=64
             - --entries-batch-ms=50
             - --entries-batch-max=64
@@ -107,10 +107,10 @@ spec:
             failureThreshold: 6
           resources:
             requests:
-              cpu: "250m"
+              cpu: "500m"
               memory: 256Mi
             limits:
-              cpu: "2"
+              cpu: "4"
               memory: 1Gi
         - name: autorecovery
           image: docker.io/library/openledger-autorecovery:local

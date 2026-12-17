@@ -113,14 +113,16 @@ impl<'a> LedgerWriter<'a> {
 type PipeJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Process-wide worker pool for [`PipelineWriter::submit`] (avoids one OS thread per entry).
+///
+/// Size: `2×CPU` (at least 2) — dedicated OS pools must not exceed twice host parallelism.
 fn pipe_pool() -> &'static Sender<PipeJob> {
     static POOL: OnceLock<Sender<PipeJob>> = OnceLock::new();
     POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<PipeJob>();
         let rx = Arc::new(Mutex::new(rx));
         let n = std::thread::available_parallelism()
-            .map(|p| p.get().saturating_mul(2).max(4))
-            .unwrap_or(4);
+            .map(|p| p.get().saturating_mul(2).max(2))
+            .unwrap_or(2);
         for i in 0..n {
             let rx = Arc::clone(&rx);
             std::thread::Builder::new()

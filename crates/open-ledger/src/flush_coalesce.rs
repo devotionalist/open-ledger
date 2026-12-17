@@ -26,24 +26,26 @@ pub(crate) trait HasGroupCommitFlags {
     fn is_shutdown(&self) -> bool;
 }
 
-/// Solo-only quiet: flush after a ~1ms pause when exactly one waiter is pending.
+/// Quiet flush is allowed at any waiter count below `max_records`.
 ///
-/// Once two or more waiters share the force queue, ignore quiet pauses and hold
-/// until `max_delay` / `max_records` so concurrent AddEntry storms amortize one
-/// durable sync. Allowing quiet below `max_records/4` still let under-load
-/// batches quiet-exit around ~6 and capped produce QPS.
-fn quiet_flush_threshold(_max_records: usize) -> usize {
-    2
+/// Under a continuous AddEntry storm, arrivals keep changing `waiters` /
+/// `work_mark`, so the quiet branch does not fire and the flusher still holds
+/// until `max_delay` / `max_records` (amortized sync). When arrivals pause for
+/// ~1ms, flush early instead of padding out the full batch delay — that padding
+/// dominated Qa latency under deep pipelines.
+fn quiet_flush_threshold(max_records: usize) -> usize {
+    max_records
 }
 
-/// Coalesce until `max_records`, `max_delay`, kick/shutdown, or (solo only) a
-/// quiet slice with no new work.
+/// Coalesce until `max_records`, `max_delay`, kick/shutdown, or a quiet slice
+/// with no new work (any waiter count below cap).
 ///
 /// Steps:
 /// 1. If kick / zero delay / already at cap / shutdown → return immediately.
 /// 2. Otherwise wait up to `max_delay`, waking on each arrival.
-/// 3. Solo waiter (`waiters < 2`) may quiet-flush after ~1ms with no new work.
-/// 4. Two or more waiters ignore quiet and hold until deadline or cap.
+/// 3. If a ~1ms quiet window sees no new waiters/work and count `< max_records`,
+///    flush early (solo or multi-waiter).
+/// 4. Continuous arrivals skip quiet and hold until deadline or cap.
 pub(crate) fn coalesce_group_commit<'a, S>(
     cv: &Condvar,
     mut st: MutexGuard<'a, S>,
@@ -113,17 +115,48 @@ mod tests {
     }
 
     #[test]
-    fn quiet_threshold_is_solo_only() {
-        assert_eq!(quiet_flush_threshold(64), 2);
-        assert_eq!(quiet_flush_threshold(4), 2);
-        assert_eq!(quiet_flush_threshold(1), 2);
+    fn quiet_threshold_allows_any_count_below_cap() {
+        assert_eq!(quiet_flush_threshold(64), 64);
+        assert_eq!(quiet_flush_threshold(4), 4);
+        assert_eq!(quiet_flush_threshold(1), 1);
     }
 
     #[test]
-    fn multi_waiter_batch_ignores_quiet_until_deadline() {
+    fn multi_waiter_quiet_flushes_when_arrivals_pause() {
         let cv = Condvar::new();
         let state = Mutex::new(Fake {
-            // Two waiters: above solo quiet threshold.
+            pending: 2,
+            kick: false,
+            shutdown: false,
+        });
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let st = state.lock().unwrap();
+                let st = coalesce_group_commit(
+                    &cv,
+                    st,
+                    Duration::from_millis(50),
+                    64,
+                    |s| s.pending,
+                    |s| s.pending > 0,
+                    |s| s.pending,
+                );
+                drop(st);
+            });
+        });
+        // Static multi-waiter should quiet-exit (~1ms), not pad to max_delay.
+        assert!(
+            started.elapsed() < Duration::from_millis(25),
+            "multi-waiter batch held to deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn continuous_arrivals_hold_until_deadline() {
+        let cv = Condvar::new();
+        let state = Mutex::new(Fake {
             pending: 2,
             kick: false,
             shutdown: false,
@@ -143,11 +176,18 @@ mod tests {
                 );
                 drop(st);
             });
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(1));
+                    let mut g = state.lock().unwrap();
+                    g.pending += 1;
+                    cv.notify_all();
+                }
+            });
         });
-        // Must have waited near max_delay (not ~1ms quiet).
         assert!(
             started.elapsed() >= Duration::from_millis(20),
-            "multi-waiter batch quiet-exited early: {:?}",
+            "continuous arrivals quiet-exited early: {:?}",
             started.elapsed()
         );
     }

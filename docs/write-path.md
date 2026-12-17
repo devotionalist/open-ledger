@@ -37,7 +37,7 @@ flowchart TB
 
   subgraph WaitPool["bookie-wait-*"]
     V1[JournalTicket::wait]
-    V2[finish_mutation]
+    V2[AddEntry: Finish then finish_mutation]
     V3[per-ledger apply + persist]
     V4[entries.mark_dirty]
     V5[ckpt.advance non-blocking drain]
@@ -61,7 +61,7 @@ flowchart TB
   W3 -->|"pending + notify"| J1
   W4 -->|"enqueued before prepare returns"| V1
   J3 -->|"covers this offset"| V1
-  V5 -->|"journal durable"| F1
+  V1 -->|"AddEntry: journal durable"| F1
   F1 --> F2
   V4 -.->|"does not block ack"| E1
 ```
@@ -80,11 +80,15 @@ flowchart TD
   D -->|Ok Some pending+ticket| G[wait_pool.spawn]
   G --> H[write pool returns]
   H --> I[ticket.wait]
-  I --> J[finish_mutation]
-  J --> K[tx.send result]
+  I --> J{ack_after_journal_wait?}
+  J -->|AddEntry| K1[tx.send Ok]
+  K1 --> K2[re-queue finish_mutation on wait pool]
+  J -->|meta mutates| K3[finish_mutation]
+  K3 --> K4[tx.send result]
   E --> L[reactor await rx]
   F --> L
-  K --> L
+  K1 --> L
+  K4 --> L
   L --> M[observe + map Status]
   M --> N[Finish RPC]
 ```
@@ -93,12 +97,13 @@ flowchart TD
 |---|---|---|
 | `Err` | prepare failed (fence / conflict / I/O…) | **write pool** immediately |
 | `Ok(None)` | idempotent no-op; no journal | **write pool** immediately |
-| `Ok(Some)` | already `append_submit` | **wait pool** after wait+finish |
+| `Ok(Some)` + Add | already `append_submit` | **wait pool** after journal wait (finish continues) |
+| `Ok(Some)` + other | already `append_submit` | **wait pool** after wait+finish |
 
 Remember:
 
 1. **On `Ok(Some)`, `wait_pool.spawn` before the write job ends** — ticket/pending owned by the wait pool; write workers never block across `sync_data`.
-2. **Reactor awaits write-pool join, then `rx`** — prepare errors finish early; with a ticket, wait for journal force + finish.
+2. **Reactor awaits write-pool join, then `rx`** — prepare errors finish early; AddEntry acks at journal force; create/fence/LAC/delete still wait for finish.
 3. **Completer is enqueued before prepare returns** — RPC cancel still runs wait+finish so a durable journal record cannot skip apply/ckpt.
 
 ## Steps
@@ -106,8 +111,8 @@ Remember:
 1. **Receive** — tonic parses the unary RPC and enters `react_write` (no journal I/O on the reactor).
 2. **Write pool prepare** — encode OLJ1 (Add payload stays shared `Bytes`), `append_submit`, enqueue the wait-pool completer before prepare returns.
 3. **Journal flusher** — coalesce up to `--journal-batch-ms` / `--journal-batch-max`, one write + durable sync, wake tickets. State machine: [journal-force-state.md](./journal-force-state.md).
-4. **Wait pool** — `JournalTicket::wait`, then `finish_mutation`: per-ledger FIFO apply + persist, `entries.mark_dirty`, non-blocking `ckpt.advance`. Step detail: [finish-mutation.md](./finish-mutation.md).
-5. **Finish** — RPC returns Ok; the client counts toward Qa / Confirm.
+4. **Wait pool** — `JournalTicket::wait`. For AddEntry, Finish immediately then `finish_mutation` in the background; for create/fence/LAC/delete, `finish_mutation` then Finish. Step detail: [finish-mutation.md](./finish-mutation.md).
+5. **Finish** — RPC returns Ok (journal durable for AddEntry); the client counts toward Qa / Confirm.
 6. **Entries flusher (async)** — batch fdatasync; disk checkpoint / journal GC after entries are durable.
 
 ## Invariants

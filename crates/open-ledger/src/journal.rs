@@ -510,6 +510,24 @@ pub struct PendingMutation {
     pub(crate) rec_len: u64,
 }
 
+impl PendingMutation {
+    /// Whether gRPC may Finish after journal durability without waiting for apply.
+    ///
+    /// Steps:
+    /// 1. Inspect the queued [`Rec`] kind.
+    /// 2. Return `true` only for [`Rec::Add`] (normal / recovery): journal is the
+    ///    ack durability boundary; `finish_mutation` may run after Finish so the
+    ///    wait pool is not serialized on the Qa path.
+    /// 3. Return `false` for create / fence / explicit LAC / delete so those
+    ///    mutates stay visible (and fence takes effect) before the RPC returns.
+    ///
+    /// Invariant: callers that early-ack **must** still run `finish_mutation`
+    /// (cancel-safe completer) so checkpoint / GC cannot skip a durable record.
+    pub fn ack_after_journal_wait(&self) -> bool {
+        matches!(self.rec, Rec::Add { .. })
+    }
+}
+
 /// Shared force state for journal group commit (offsets are **global** across segments).
 pub(crate) struct JournalForceState {
     /// Global byte end of all journal data.

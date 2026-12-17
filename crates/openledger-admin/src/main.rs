@@ -180,8 +180,17 @@ fn init_logging() {
 fn main() {
     init_logging();
     let args = Args::parse();
+    // Cap OS threads: async workers ≈ 1×CPU, spawn_blocking ≤ 2×CPU.
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let blocking = cpus.saturating_mul(2).max(2);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(cpus)
+        .max_blocking_threads(blocking)
+        .thread_name("tokio-rt-worker")
         .build()
         .expect("runtime");
     if let Err(err) = rt.block_on(run(args)) {

@@ -4,6 +4,9 @@
 //! `spawn_blocking` pool so reactor latency stays predictable under load.
 //! Uses [`crossbeam_channel`] so workers do not serialize on a shared
 //! `Mutex<Receiver>` when dequeuing jobs.
+//!
+//! OS thread policy: process WorkPool budget is **`2×CPU`** total, split across
+//! write / wait / read. Each pool is also hard-capped at `2×CPU`.
 
 use std::thread;
 
@@ -37,21 +40,46 @@ impl WorkPool {
         std::sync::Arc::new(Self { tx })
     }
 
-    /// Default size: `2 * available_parallelism` (at least 4).
-    pub fn default_size() -> usize {
-        let cores = thread::available_parallelism()
+    /// Host parallelism (at least 1).
+    pub fn cpu_count() -> usize {
+        thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4);
-        (cores.saturating_mul(2)).max(4)
+            .unwrap_or(1)
+            .max(1)
     }
 
-    /// `0` means [`Self::default_size`].
-    pub fn resolve_size(configured: usize) -> usize {
-        if configured == 0 {
-            Self::default_size()
-        } else {
-            configured
-        }
+    /// Process OS WorkPool budget: `2×CPU`, floored at **24** so small containers
+    /// (often `nproc=2`) still get usable write/wait/read parallelism (~8 each).
+    pub fn max_os_workers() -> usize {
+        Self::cpu_count().saturating_mul(2).max(24)
+    }
+
+    /// Per-pool hard cap: `⌊budget/3⌋` (at least 2) so write+wait+read ≤ budget.
+    pub fn per_pool_cap() -> usize {
+        (Self::max_os_workers() / 3).max(2)
+    }
+
+    /// Default write-pool size (= [`Self::per_pool_cap`]).
+    pub fn default_write_size() -> usize {
+        Self::per_pool_cap()
+    }
+
+    /// Default wait-pool size: matches write (prepare must not block on journal wait).
+    pub fn default_wait_size() -> usize {
+        Self::default_write_size()
+    }
+
+    /// Default read-pool size: remainder of the budget after write+wait.
+    pub fn default_read_size() -> usize {
+        let budget = Self::max_os_workers();
+        let used = Self::default_write_size().saturating_mul(2);
+        budget.saturating_sub(used).max(1).min(Self::per_pool_cap())
+    }
+
+    /// Resolve a configured size: `0` → `default`, then hard-cap at [`Self::per_pool_cap`].
+    pub fn resolve_size(configured: usize, default: usize) -> usize {
+        let n = if configured == 0 { default } else { configured };
+        n.max(1).min(Self::per_pool_cap())
     }
 
     /// Run `f` on a worker thread; await the result on the reactor.

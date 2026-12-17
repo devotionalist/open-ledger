@@ -85,18 +85,36 @@ struct Args {
     #[arg(long, default_value_t = false)]
     ready: bool,
 
-    /// Write work-pool threads for journal / mutate RPCs (`0` = auto = `2×CPU`, min 4).
-    /// Legacy alias: `--work-pool-size` (same value).
+    /// Write work-pool threads for journal / mutate RPCs (`0` = auto ≈ `2×CPU/3`,
+    /// hard-capped at `2×CPU`). Legacy alias: `--work-pool-size`.
     #[arg(long, visible_alias = "work-pool-size", default_value_t = 0)]
     work_pool_write_size: usize,
 
-    /// Read work-pool threads for `ReadEntry` / `ReadEntries` (`0` = auto = `2×CPU`, min 4).
+    /// Read work-pool threads for `ReadEntry` / `ReadEntries` (`0` = auto = budget
+    /// remainder after write+wait; hard-capped at `2×CPU`).
     #[arg(long, default_value_t = 0)]
     work_pool_read_size: usize,
 }
 
-#[tokio::main]
-async fn main() -> open_ledger::Result<()> {
+/// Purpose: Run openledgerd until shutdown with OS threads capped at `2×CPU`.
+///
+/// Steps:
+/// 1. Build a multi-thread Tokio runtime (`workers=1×CPU`, `max_blocking=2×CPU`).
+/// 2. `block_on` the async bookie serve path.
+fn main() -> open_ledger::Result<()> {
+    let cpus = WorkPool::cpu_count();
+    let blocking = WorkPool::max_os_workers();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(cpus)
+        .max_blocking_threads(blocking)
+        .thread_name("tokio-rt-worker")
+        .build()
+        .map_err(open_ledger::Error::Io)?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> open_ledger::Result<()> {
     logging::init();
 
     let args = Args::parse();
@@ -171,19 +189,26 @@ async fn main() -> open_ledger::Result<()> {
     });
 
     let grace = Duration::from_secs(args.shutdown_grace_secs);
-    let write_pool_size = WorkPool::resolve_size(args.work_pool_write_size);
-    let read_pool_size = WorkPool::resolve_size(args.work_pool_read_size);
+    // Process WorkPool budget ≤ 2×CPU: write ≈ wait ≈ budget/3, read = remainder.
+    let write_pool_size =
+        WorkPool::resolve_size(args.work_pool_write_size, WorkPool::default_write_size());
+    // Wait mirrors write (prepare must not block on journal wait); same default helper.
+    let wait_pool_size =
+        WorkPool::resolve_size(write_pool_size, WorkPool::default_wait_size());
+    let read_pool_size =
+        WorkPool::resolve_size(args.work_pool_read_size, WorkPool::default_read_size());
     let write_pool = WorkPool::new("bookie-write", write_pool_size);
     // Same size as write: held across journal sync_data while write pool keeps preparing.
-    let wait_pool = WorkPool::new("bookie-wait", write_pool_size);
+    let wait_pool = WorkPool::new("bookie-wait", wait_pool_size);
     let read_pool = WorkPool::new("bookie-read", read_pool_size);
 
     info!(
         %args.listen,
         model = "callback/async-reaction+work-pool",
         work_pool_write_size = write_pool_size,
-        work_pool_wait_size = write_pool_size,
+        work_pool_wait_size = wait_pool_size,
         work_pool_read_size = read_pool_size,
+        work_pool_os_cap = WorkPool::max_os_workers(),
         shutdown_grace_secs = args.shutdown_grace_secs,
         "serving bookie gRPC"
     );

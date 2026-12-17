@@ -5,8 +5,10 @@
 //!
 //! 1. **Receive thread** (tonic poll / reactor): parse request, schedule work, return a future.
 //! 2. **Write pool**: journal prepare (`AddEntry`, fence, …) only.
-//! 3. **Wait pool**: journal ticket wait + `finish_mutation` (held across `sync_data`);
-//!    completer is enqueued before prepare returns so RPC cancel cannot skip finish.
+//! 3. **Wait pool**: journal ticket wait (held across `sync_data`); AddEntry Finishes
+//!    after journal durability and runs `finish_mutation` in the background; other
+//!    mutates still wait for finish before Finish. Completer is enqueued before
+//!    prepare returns so RPC cancel cannot skip finish.
 //! 4. **Read pool**: seek / range reads (`ReadEntry`, `ReadEntries`).
 //! 5. **Cheap path**: memory-only RPCs (`IsFenced`, `ReadLastConfirmed`, …) run inline on the reactor.
 //! 6. **Finish**: the future completes → tonic sends the response (no sync wait on the receive path).
@@ -95,11 +97,23 @@ impl BookieService {
         result.map_err(map_err)
     }
 
-    /// Journal mutate path: write-pool prepare → wait-pool wait+finish.
+    /// Journal mutate path: write-pool prepare → wait-pool wait (+ finish).
     ///
     /// Completer owns [`PendingMutation`] / [`JournalTicket`] before the prepare job
     /// returns so RPC cancel cannot drop a durable journal record without advancing
     /// checkpoint. Write-pool threads stay free during journal `sync_data`.
+    ///
+    /// Steps:
+    /// 1. Schedule prepare on the write pool (encode + `append_submit`).
+    /// 2. On `Ok(Some)`, wait-pool runs `ticket.wait` (journal durable).
+    /// 3. If [`PendingMutation::ack_after_journal_wait`] (AddEntry): `tx.send(Ok)`,
+    ///    then re-queue `finish_mutation` on the wait pool (serve/ckpt off Qa;
+    ///    wait worker free for the next ticket).
+    /// 4. Else (create / fence / LAC / delete): `finish_mutation` then `tx.send`.
+    /// 5. Reactor awaits `rx`, observes metrics, maps errors to tonic [`Status`].
+    ///
+    /// Failure: prepare / journal wait errors fail the RPC. Post-ack `finish_mutation`
+    /// errors are logged; the record remains durable in the journal for replay.
     #[allow(clippy::result_large_err)]
     async fn react_write<F>(
         &self,
@@ -129,12 +143,36 @@ impl BookieService {
                 }
                 Ok(Some((pending, ticket))) => {
                     let bookie = Arc::clone(&bookie);
+                    let wait_pool_finish = Arc::clone(&wait_pool);
+                    let early_ack = pending.ack_after_journal_wait();
                     wait_pool.spawn(move || {
-                        let res = (|| {
-                            let end = ticket.wait()?;
-                            bookie.finish_mutation(pending, end)
-                        })();
-                        let _ = tx.send(res);
+                        let end = match ticket.wait() {
+                            Ok(end) => end,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        if early_ack {
+                            // Ack at journal durability; re-queue finish so this
+                            // worker can take another ticket.wait immediately.
+                            let _ = tx.send(Ok(()));
+                            let bookie = Arc::clone(&bookie);
+                            wait_pool_finish.spawn(move || {
+                                if let Err(e) = bookie.finish_mutation(pending, end) {
+                                    tracing::error!(
+                                        target: "openledgerd::grpc",
+                                        error = %e,
+                                        method,
+                                        "finish_mutation after AddEntry ack failed; journal durable, will replay"
+                                    );
+                                }
+                            });
+                        } else if let Err(e) = bookie.finish_mutation(pending, end) {
+                            let _ = tx.send(Err(e));
+                        } else {
+                            let _ = tx.send(Ok(()));
+                        }
                     });
                 }
             })
