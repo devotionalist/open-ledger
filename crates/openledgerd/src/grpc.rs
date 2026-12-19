@@ -122,9 +122,7 @@ impl BookieService {
         prepare: F,
     ) -> Result<(), Status>
     where
-        F: FnOnce(
-                &LocalBookie,
-            ) -> open_ledger::Result<Option<(PendingMutation, JournalTicket)>>
+        F: FnOnce(&LocalBookie) -> open_ledger::Result<Option<(PendingMutation, JournalTicket)>>
             + Send
             + 'static,
     {
@@ -194,13 +192,8 @@ impl BookieService {
         started: Instant,
         err: Error,
     ) -> Status {
-        self.metrics.observe_rpc(
-            method,
-            false,
-            Some(error_kind(&err)),
-            bytes,
-            started,
-        );
+        self.metrics
+            .observe_rpc(method, false, Some(error_kind(&err)), bytes, started);
         map_err(err)
     }
 
@@ -315,13 +308,7 @@ fn map_err(err: Error) -> Status {
             0,
             err.to_string(),
         ),
-        Error::MetaConflict(msg) => (
-            tonic::Code::Aborted,
-            ErrKind::Conflict,
-            0,
-            0,
-            msg.clone(),
-        ),
+        Error::MetaConflict(msg) => (tonic::Code::Aborted, ErrKind::Conflict, 0, 0, msg.clone()),
         Error::NotEnoughBookies => (
             tonic::Code::Unavailable,
             ErrKind::Internal,
@@ -537,9 +524,7 @@ impl BookieRpc for BookieService {
         req: Request<ReadLastConfirmedRequest>,
     ) -> Result<Response<ReadLastConfirmedResponse>, Status> {
         let r = req.into_inner();
-        let lac = self.react_cheap("ReadLastConfirmed", |b| {
-            b.read_last_confirmed(r.ledger_id)
-        })?;
+        let lac = self.react_cheap("ReadLastConfirmed", |b| b.read_last_confirmed(r.ledger_id))?;
         Ok(Response::new(ReadLastConfirmedResponse { lac }))
     }
 

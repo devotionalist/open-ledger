@@ -248,9 +248,8 @@ fn fetch_disk_stats(host_port: &str) -> Option<(u64, u64)> {
     let mut stream = TcpStream::connect(host_port).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let req = format!(
-        "GET /api/v1/status HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /api/v1/status HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).ok()?;

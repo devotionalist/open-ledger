@@ -143,8 +143,8 @@ fn should_still_delete(meta: &LedgerMeta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory_bookie::MemoryBookie;
     use crate::ledger_meta::MemoryMetaStore;
+    use crate::memory_bookie::MemoryBookie;
     use crate::store::Bookie;
 
     #[test]

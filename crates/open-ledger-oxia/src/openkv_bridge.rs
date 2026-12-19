@@ -21,9 +21,7 @@ mod pb {
 
 use pb::ds_service_client::DsServiceClient;
 use pb::kv_service_client::KvServiceClient;
-use pb::{
-    DeleteRequest, GetRequest, PutRequest, SAddRequest, SMembersRequest, SRemRequest,
-};
+use pb::{DeleteRequest, GetRequest, PutRequest, SAddRequest, SMembersRequest, SRemRequest};
 
 /// Request forwarded to the OpenKV bridge thread.
 enum Req {

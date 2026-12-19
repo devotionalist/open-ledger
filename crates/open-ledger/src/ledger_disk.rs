@@ -25,8 +25,8 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
 use crate::bookie_state::{BookieState, EntrySlot, LedgerMem};
+use crate::error::{Error, Result};
 use crate::types::{Entry, EntryId, LedgerId};
 
 const ENTRIES_MAGIC: &[u8; 4] = b"OLE2";
@@ -391,12 +391,12 @@ fn rebuild_ledger(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<(
 }
 
 /// One complete OLE2 record starting at `src_off` inside a torn-free entries buffer.
-fn slice_ole2_record<'a>(
+fn slice_ole2_record(
     ledger_id: LedgerId,
     entry_id: EntryId,
-    buf: &'a [u8],
+    buf: &[u8],
     src_off: usize,
-) -> Result<&'a [u8]> {
+) -> Result<&[u8]> {
     if src_off + 20 > buf.len() {
         return Err(Error::Codec(format!(
             "ledger {ledger_id} entry {entry_id}: OLE2 header past EOF"

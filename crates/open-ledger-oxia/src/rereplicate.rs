@@ -21,6 +21,7 @@ const COPY_READ_BATCH: usize = 64;
 ///
 /// Returns `Ok(true)` when spare ensemble no longer lists missing, or inplace
 /// copy finished for all fragments that listed the missing bookie.
+#[allow(clippy::too_many_arguments)]
 pub fn rereplicate_task(
     metas: &dyn LedgerMetaStore,
     task: &RereplicateTask,
@@ -130,6 +131,7 @@ fn fence_open_sources(
     let _ = local.fence_ledger(meta.ledger_id, &meta.master_key);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_fragment(
     meta: &LedgerMeta,
     frag_idx: usize,

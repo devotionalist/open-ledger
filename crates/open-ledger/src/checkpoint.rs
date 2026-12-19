@@ -88,8 +88,24 @@ impl CheckpointState {
     }
 
     /// Record this finish and advance `next_off` through any consecutive deferred work.
-    pub(crate) fn advance(&mut self, root: &Path, start_off: u64, end_off: u64, needs_entries: bool) -> Result<()> {
-        if self.deferred.insert(start_off, DeferredCkpt { end_off, needs_entries }).is_some() {
+    pub(crate) fn advance(
+        &mut self,
+        root: &Path,
+        start_off: u64,
+        end_off: u64,
+        needs_entries: bool,
+    ) -> Result<()> {
+        if self
+            .deferred
+            .insert(
+                start_off,
+                DeferredCkpt {
+                    end_off,
+                    needs_entries,
+                },
+            )
+            .is_some()
+        {
             return Err(Error::Codec(format!(
                 "duplicate checkpoint finish at journal offset {start_off}"
             )));

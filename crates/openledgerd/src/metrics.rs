@@ -33,10 +33,7 @@ impl Metrics {
     pub fn new() -> prometheus::Result<Arc<Self>> {
         let registry = Registry::new();
         let rpc_total = IntCounterVec::new(
-            Opts::new(
-                "openledger_bookie_rpc_total",
-                "Bookie gRPC calls completed",
-            ),
+            Opts::new("openledger_bookie_rpc_total", "Bookie gRPC calls completed"),
             &["method", "result"],
         )?;
         let rpc_errors = IntCounterVec::new(
@@ -67,8 +64,10 @@ impl Metrics {
             "openledger_bookie_journal_bytes",
             "Durable journal length in bytes",
         )?;
-        let ledger_count =
-            IntGauge::new("openledger_bookie_ledgers", "Ledgers present on this bookie")?;
+        let ledger_count = IntGauge::new(
+            "openledger_bookie_ledgers",
+            "Ledgers present on this bookie",
+        )?;
         let fenced_count = IntGauge::new(
             "openledger_bookie_fenced_ledgers",
             "Fenced ledgers on this bookie",

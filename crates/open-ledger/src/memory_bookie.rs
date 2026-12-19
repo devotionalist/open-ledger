@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 
-use crate::error::{Error, Result};
 use crate::bookie_state::{BookieState, Rec};
+use crate::error::{Error, Result};
 use crate::store::Bookie;
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
@@ -122,6 +122,64 @@ impl Bookie for MemoryBookie {
     }
 }
 
+const LEDGER_STORE_KEY: &[u8] = b"ledger-store-key";
+
+impl crate::store::LedgerStore for MemoryBookie {
+    fn create(
+        &self,
+        ledger_id: LedgerId,
+        quorum: Quorum,
+        ensemble: Ensemble,
+        this_bookie: &BookieId,
+    ) -> Result<()> {
+        quorum
+            .validate()
+            .map_err(|e| Error::InvalidArgument(e.into()))?;
+        if !ensemble.iter().any(|b| b == this_bookie) {
+            return Err(Error::InvalidArgument("this_bookie not in ensemble".into()));
+        }
+        if ensemble.len() != quorum.e as usize {
+            return Err(Error::InvalidArgument("ensemble len must equal E".into()));
+        }
+        self.create_ledger(ledger_id, LEDGER_STORE_KEY)
+    }
+
+    fn append(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.add_entry(ledger_id, entry_id, lac, payload, LEDGER_STORE_KEY)
+    }
+
+    fn fence(&self, ledger_id: LedgerId) -> Result<()> {
+        self.fence_ledger(ledger_id, LEDGER_STORE_KEY)
+    }
+
+    fn recover(&self, ledger_id: LedgerId) -> Result<i64> {
+        self.fence_ledger(ledger_id, LEDGER_STORE_KEY)?;
+        self.last_entry_id(ledger_id)
+    }
+
+    fn close(&self, ledger_id: LedgerId, last_entry_id: i64) -> Result<()> {
+        let last = self.last_entry_id(ledger_id)?;
+        if last_entry_id < -1 || last_entry_id > last {
+            return Err(Error::InvalidArgument("last_entry_id out of range".into()));
+        }
+        Ok(())
+    }
+
+    fn read(&self, ledger_id: LedgerId, from_entry_id: EntryId, max: usize) -> Result<Vec<Entry>> {
+        self.read_entries(ledger_id, from_entry_id, max)
+    }
+
+    fn delete(&self, ledger_id: LedgerId) -> Result<()> {
+        self.delete_ledger(ledger_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,63 +262,5 @@ mod tests {
         for id in 1..=64u64 {
             assert_eq!(b.last_entry_id(id).unwrap(), 0);
         }
-    }
-}
-
-const LEDGER_STORE_KEY: &[u8] = b"ledger-store-key";
-
-impl crate::store::LedgerStore for MemoryBookie {
-    fn create(
-        &self,
-        ledger_id: LedgerId,
-        quorum: Quorum,
-        ensemble: Ensemble,
-        this_bookie: &BookieId,
-    ) -> Result<()> {
-        quorum
-            .validate()
-            .map_err(|e| Error::InvalidArgument(e.into()))?;
-        if !ensemble.iter().any(|b| b == this_bookie) {
-            return Err(Error::InvalidArgument("this_bookie not in ensemble".into()));
-        }
-        if ensemble.len() != quorum.e as usize {
-            return Err(Error::InvalidArgument("ensemble len must equal E".into()));
-        }
-        self.create_ledger(ledger_id, LEDGER_STORE_KEY)
-    }
-
-    fn append(
-        &self,
-        ledger_id: LedgerId,
-        entry_id: EntryId,
-        lac: i64,
-        payload: Bytes,
-    ) -> Result<()> {
-        self.add_entry(ledger_id, entry_id, lac, payload, LEDGER_STORE_KEY)
-    }
-
-    fn fence(&self, ledger_id: LedgerId) -> Result<()> {
-        self.fence_ledger(ledger_id, LEDGER_STORE_KEY)
-    }
-
-    fn recover(&self, ledger_id: LedgerId) -> Result<i64> {
-        self.fence_ledger(ledger_id, LEDGER_STORE_KEY)?;
-        self.last_entry_id(ledger_id)
-    }
-
-    fn close(&self, ledger_id: LedgerId, last_entry_id: i64) -> Result<()> {
-        let last = self.last_entry_id(ledger_id)?;
-        if last_entry_id < -1 || last_entry_id > last {
-            return Err(Error::InvalidArgument("last_entry_id out of range".into()));
-        }
-        Ok(())
-    }
-
-    fn read(&self, ledger_id: LedgerId, from_entry_id: EntryId, max: usize) -> Result<Vec<Entry>> {
-        self.read_entries(ledger_id, from_entry_id, max)
-    }
-
-    fn delete(&self, ledger_id: LedgerId) -> Result<()> {
-        self.delete_ledger(ledger_id)
     }
 }

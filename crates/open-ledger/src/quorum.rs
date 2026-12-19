@@ -9,10 +9,10 @@ use std::sync::mpsc;
 
 use bytes::Bytes;
 
-use crate::striping::{fragment_for, write_quorum_covered, write_set};
 use crate::error::{Error, Result};
 use crate::ledger_meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
 use crate::store::Bookie;
+use crate::striping::{fragment_for, write_quorum_covered, write_set};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quorum};
 
 const CAS_ATTEMPTS: usize = 16;
@@ -753,8 +753,8 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory_bookie::MemoryBookie;
     use crate::ledger_meta::MemoryMetaStore;
+    use crate::memory_bookie::MemoryBookie;
 
     const KEY: &[u8] = b"k";
 

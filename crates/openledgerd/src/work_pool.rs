@@ -94,7 +94,8 @@ impl WorkPool {
                 let _ = otx.send(f());
             }))
             .map_err(|_| "work pool closed".to_string())?;
-        orx.await.map_err(|_| "work pool worker dropped".to_string())
+        orx.await
+            .map_err(|_| "work pool worker dropped".to_string())
     }
 
     /// Enqueue `f` without awaiting (fire-and-forget from another worker).

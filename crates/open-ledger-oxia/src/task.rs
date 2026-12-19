@@ -56,12 +56,13 @@ pub fn enqueue_task(coord: &dyn CoordStore, task: &RereplicateTask) -> Result<()
                 Ok(())
             }
         },
-        Err(Error::NotFound(_)) => match coord.put(&key, &task.to_bytes()?, PutExpect::NotExists, false)
-        {
-            Ok(_) => Ok(()),
-            Err(Error::AlreadyExists(_)) | Err(Error::VersionConflict(_)) => Ok(()),
-            Err(err) => Err(err),
-        },
+        Err(Error::NotFound(_)) => {
+            match coord.put(&key, &task.to_bytes()?, PutExpect::NotExists, false) {
+                Ok(_) => Ok(()),
+                Err(Error::AlreadyExists(_)) | Err(Error::VersionConflict(_)) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
         Err(err) => Err(err),
     }
 }

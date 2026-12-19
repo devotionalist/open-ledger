@@ -10,12 +10,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::error::{Error, Result};
 use crate::flush_coalesce::{
     coalesce_group_commit, validate_batch_max, HasGroupCommitFlags, DEFAULT_BATCH_DELAY,
     DEFAULT_BATCH_MAX_RECORDS,
 };
 use crate::ledger_disk::LedgerFdCache;
-use crate::error::{Error, Result};
 
 /// Entries (`entries.bin` + `index.bin`) group-commit batching for a dedicated flusher.
 ///
@@ -219,9 +219,9 @@ impl EntriesShared {
                     Ok(()) => {
                         st.forced_ticket = sync_to;
                         self.force_total.fetch_add(1, Ordering::Relaxed);
-                        self.force_waiters_sum.fetch_add(batch_len, Ordering::Relaxed);
-                        let caught_up =
-                            st.dirty.is_empty() && st.forced_ticket >= st.next_ticket;
+                        self.force_waiters_sum
+                            .fetch_add(batch_len, Ordering::Relaxed);
+                        let caught_up = st.dirty.is_empty() && st.forced_ticket >= st.next_ticket;
                         if caught_up {
                             self.after_force_ok.lock().expect("after_force_ok").clone()
                         } else {

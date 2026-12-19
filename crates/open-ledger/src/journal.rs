@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 
+use crate::bookie_state::Rec;
 use crate::error::{Error, Result};
 use crate::flush_coalesce::{
     coalesce_group_commit, validate_batch_max, HasGroupCommitFlags, DEFAULT_BATCH_DELAY,
     DEFAULT_BATCH_MAX_RECORDS,
 };
-use crate::bookie_state::Rec;
 use crate::types::LedgerId;
 
 const MAGIC: [u8; 4] = *b"OLJ1";
@@ -61,6 +61,7 @@ impl EncodedRecord {
     }
 
     /// Append the full frame into `out` (one payload copy into the coalesce buffer).
+    #[cfg(test)]
     pub fn append_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.prefix);
         if let Some(p) = &self.payload {
@@ -676,7 +677,12 @@ pub(crate) struct GroupJournal {
 }
 
 impl GroupJournal {
-    pub(crate) fn open(dir: &Path, active_start: u64, tip: u64, batch: JournalBatch) -> Result<Self> {
+    pub(crate) fn open(
+        dir: &Path,
+        active_start: u64,
+        tip: u64,
+        batch: JournalBatch,
+    ) -> Result<Self> {
         let batch = batch.validated()?;
         let path = segment_path(dir, active_start);
         let file = OpenOptions::new()
@@ -906,7 +912,8 @@ impl JournalShared {
                 Ok(ends) => {
                     st.forced_off = st.written_off.max(st.forced_off);
                     self.force_total.fetch_add(1, Ordering::Relaxed);
-                    self.force_waiters_sum.fetch_add(batch_len, Ordering::Relaxed);
+                    self.force_waiters_sum
+                        .fetch_add(batch_len, Ordering::Relaxed);
                     finish_append_batch(batch, Ok(ends));
                 }
                 Err(e) => {
@@ -944,7 +951,8 @@ impl JournalShared {
                             f.write_all(&chunk).map_err(|e| e.to_string())?;
                             chunk.clear();
                         }
-                        Self::rotate_locked(&mut f, &mut st, &self.dir).map_err(|e| e.to_string())?;
+                        Self::rotate_locked(&mut f, &mut st, &self.dir)
+                            .map_err(|e| e.to_string())?;
                     }
                 }
                 let local_end = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?
@@ -957,7 +965,8 @@ impl JournalShared {
             }
         }
         if !chunk.is_empty() {
-            crate::durable_io::write_all_and_sync_data(&mut f, &chunk).map_err(|e| e.to_string())?;
+            crate::durable_io::write_all_and_sync_data(&mut f, &chunk)
+                .map_err(|e| e.to_string())?;
         }
         Ok(ends)
     }
@@ -1044,4 +1053,3 @@ impl JournalGcHandle {
         }
     }
 }
-

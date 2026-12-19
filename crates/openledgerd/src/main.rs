@@ -172,7 +172,12 @@ async fn async_main() -> open_ledger::Result<()> {
         // pipeline (PipelineWriter / async multi-inflight) so journal group commit
         // sees concurrent waiters.
         let next = bookie.read(1, 0, 1024)?.len() as u64;
-        bookie.append(1, next, next as i64 - 1, bytes::Bytes::from_static(b"smoke"))?;
+        bookie.append(
+            1,
+            next,
+            next as i64 - 1,
+            bytes::Bytes::from_static(b"smoke"),
+        )?;
         info!(entry_id = next, "smoke append ok");
         bookie.flush()?;
         return Ok(());
@@ -193,8 +198,7 @@ async fn async_main() -> open_ledger::Result<()> {
     let write_pool_size =
         WorkPool::resolve_size(args.work_pool_write_size, WorkPool::default_write_size());
     // Wait mirrors write (prepare must not block on journal wait); same default helper.
-    let wait_pool_size =
-        WorkPool::resolve_size(write_pool_size, WorkPool::default_wait_size());
+    let wait_pool_size = WorkPool::resolve_size(write_pool_size, WorkPool::default_wait_size());
     let read_pool_size =
         WorkPool::resolve_size(args.work_pool_read_size, WorkPool::default_read_size());
     let write_pool = WorkPool::new("bookie-write", write_pool_size);

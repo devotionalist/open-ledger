@@ -17,12 +17,12 @@ mod entries;
 mod error;
 mod flush_coalesce;
 mod journal;
+#[path = "meta_keys.rs"]
+pub mod keys;
 mod ledger_disk;
 mod ledger_meta;
 mod local_bookie;
 mod memory_bookie;
-#[path = "meta_keys.rs"]
-pub mod keys;
 mod orphan_gc;
 mod quorum;
 mod store;

@@ -207,10 +207,10 @@ impl<C: CoordStore> OxiaMetaStore<C> {
                         Ok(_) => {
                             // Another thread may have filled the cache while we CAS'd;
                             // keep that batch and abandon this claim locally.
-                            self.seq.lock().expect("seq cache").install_if_empty(
-                                cur.saturating_add(1),
-                                end.saturating_add(1),
-                            );
+                            self.seq
+                                .lock()
+                                .expect("seq cache")
+                                .install_if_empty(cur.saturating_add(1), end.saturating_add(1));
                             return Ok(());
                         }
                         Err(Error::VersionConflict(_)) => continue,
@@ -283,7 +283,13 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
         let mut stored = meta;
         stored.meta_version = expected_version;
         // CAS back to the same key (canonical `ledgers/` or legacy OM `led/`).
-        self.put_meta(ledger_id, stored, PutExpect::Version(expected), Some(&old), &key)
+        self.put_meta(
+            ledger_id,
+            stored,
+            PutExpect::Version(expected),
+            Some(&old),
+            &key,
+        )
     }
 
     fn allocate_ledger_id(&self) -> Result<u64> {
@@ -322,7 +328,10 @@ impl<C: CoordStore> LedgerMetaStore for OxiaMetaStore<C> {
             Err(e) => return Err(e),
         };
         // Delete whichever key exists (canonical and/or legacy OM WireMeta).
-        for key in [keys::ledger_key(ledger_id), keys::om_wire_ledger_key(ledger_id)] {
+        for key in [
+            keys::ledger_key(ledger_id),
+            keys::om_wire_ledger_key(ledger_id),
+        ] {
             match self.coord.delete(&key, None) {
                 Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),

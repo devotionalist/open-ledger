@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use crate::bookie_state::{BookieState, Rec};
 use crate::checkpoint::{CheckpointState, LedgerApplyGate, CKPT_WRITE_BYTES};
 use crate::entries::{EntriesBatch, GroupEntries};
-use crate::ledger_disk::{self as disk, LedgerFdCache};
 use crate::error::{Error, Result};
 use crate::journal::{
     self, list_journal_segments, scan_journal_dir, GroupJournal, JournalBatch, JournalTicket,
     PendingMutation,
 };
-use crate::bookie_state::{BookieState, Rec};
+use crate::ledger_disk::{self as disk, LedgerFdCache};
 use crate::store::{Bookie, LedgerStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
