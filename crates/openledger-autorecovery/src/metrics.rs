@@ -1,6 +1,6 @@
 //! Prometheus sink for AutoRecovery observer hooks.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use open_ledger_oxia::ArObserver;
@@ -14,6 +14,9 @@ pub struct ArMetrics {
     registry: Registry,
     auditor_leader: IntGauge,
     registry_heartbeat_total: IntCounterVec,
+    registry_registered: IntGauge,
+    bookie_writable: IntGauge,
+    underreplicated_seen: IntGauge,
     tasks_enqueued: IntCounter,
     worker_ready: IntCounter,
     worker_waiting: IntCounter,
@@ -27,6 +30,9 @@ pub struct ArMetrics {
     copy_bytes: IntCounter,
     copy_seconds: Histogram,
     leader_flag: AtomicBool,
+    registered_flag: AtomicBool,
+    writable_flag: AtomicBool,
+    queue_seen: AtomicU64,
 }
 
 impl ArMetrics {
@@ -43,6 +49,18 @@ impl ArMetrics {
                 "Bookie registry heartbeat attempts",
             ),
             &["result"],
+        )?;
+        let registry_registered = IntGauge::new(
+            "openledger_ar_registry_registered",
+            "1 if this sidecar's last registry heartbeat succeeded",
+        )?;
+        let bookie_writable = IntGauge::new(
+            "openledger_ar_bookie_writable",
+            "1 if this bookie last registered as Writable",
+        )?;
+        let underreplicated_seen = IntGauge::new(
+            "openledger_ar_underreplicated_seen",
+            "Under-replicated tasks listed by this worker on the last tick",
         )?;
         let tasks_enqueued = IntCounter::new(
             "openledger_ar_tasks_enqueued_total",
@@ -99,6 +117,9 @@ impl ArMetrics {
         for c in [
             Box::new(auditor_leader.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(registry_heartbeat_total.clone()),
+            Box::new(registry_registered.clone()),
+            Box::new(bookie_writable.clone()),
+            Box::new(underreplicated_seen.clone()),
             Box::new(tasks_enqueued.clone()),
             Box::new(worker_ready.clone()),
             Box::new(worker_waiting.clone()),
@@ -119,6 +140,9 @@ impl ArMetrics {
             registry,
             auditor_leader,
             registry_heartbeat_total,
+            registry_registered,
+            bookie_writable,
+            underreplicated_seen,
             tasks_enqueued,
             worker_ready,
             worker_waiting,
@@ -132,12 +156,30 @@ impl ArMetrics {
             copy_bytes,
             copy_seconds,
             leader_flag: AtomicBool::new(false),
+            registered_flag: AtomicBool::new(false),
+            writable_flag: AtomicBool::new(false),
+            queue_seen: AtomicU64::new(0),
         }))
     }
 
     /// Whether this process currently believes it is Auditor leader.
     pub fn is_leader(&self) -> bool {
         self.leader_flag.load(Ordering::SeqCst)
+    }
+
+    /// Whether the last registry heartbeat for this bookie succeeded.
+    pub fn is_registered(&self) -> bool {
+        self.registered_flag.load(Ordering::SeqCst)
+    }
+
+    /// Whether this bookie last registered as Writable.
+    pub fn is_writable(&self) -> bool {
+        self.writable_flag.load(Ordering::SeqCst)
+    }
+
+    /// Queue length this worker listed on the last successful tick.
+    pub fn underreplicated_seen(&self) -> u64 {
+        self.queue_seen.load(Ordering::SeqCst)
     }
 
     /// Encode Prometheus text.
@@ -155,10 +197,23 @@ impl ArObserver for ArMetrics {
     }
 
     fn registry_heartbeat(&self, ok: bool) {
+        self.registry_heartbeat_info(ok, false);
+    }
+
+    fn registry_heartbeat_info(&self, ok: bool, writable: bool) {
         let result = if ok { "ok" } else { "error" };
         self.registry_heartbeat_total
             .with_label_values(&[result])
             .inc();
+        self.registered_flag.store(ok, Ordering::SeqCst);
+        self.writable_flag.store(ok && writable, Ordering::SeqCst);
+        self.registry_registered.set(if ok { 1 } else { 0 });
+        self.bookie_writable.set(if ok && writable { 1 } else { 0 });
+    }
+
+    fn worker_queue_seen(&self, tasks: u64) {
+        self.queue_seen.store(tasks, Ordering::SeqCst);
+        self.underreplicated_seen.set(tasks as i64);
     }
 
     fn task_enqueued(&self, _ledger_id: u64, _missing_bookie: &str) {

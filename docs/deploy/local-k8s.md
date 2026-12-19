@@ -5,8 +5,7 @@
 Run `openledgerd` + `openledger-autorecovery` on local k3s, with Oxia holding ledger metadata and AutoRecovery coordination state.
 
 - `openledgerd`: Bookie gRPC on `:3181`; HTTP admin/metrics on `:3182` (`/`, `/metrics`, `/ready`, `/live`).
-- Sidecar (`openledger-autorecovery`): Oxia registry + Auditor/Worker; HTTP metrics/probes on `:3183`.
-- `openledger-admin`: cluster UI + coordination gauges on `:8080`.
+- Sidecar (`openledger-autorecovery`): Oxia registry + Auditor/Worker; HTTP metrics/probes on `:3183`. Each sidecar reports only this bookie's registry heartbeat, Writable flag, and the under-replicated queue length that worker already listed.
 - Coordination (default): Oxia standalone on `:6648` (`COORD_BACKEND=oxia`).
 - Optional: OpenKV Gateway on `:19000` via `deploy/overlays/openkv` (`COORD_BACKEND=openkv`).
 - Logs: `RUST_LOG_FORMAT=json` in-cluster.
@@ -38,14 +37,7 @@ docker build -f Dockerfile.autorecovery -t openledger-autorecovery:local .
 docker save openledger-autorecovery:local | colima ssh -- sudo k3s ctr images import -
 ```
 
-### Cluster admin (Docker → debian slim)
-
-```bash
-docker build -f Dockerfile.admin -t openledger-admin:local .
-docker save openledger-admin:local | colima ssh -- sudo k3s ctr images import -
-```
-
-Node image names are `docker.io/library/openledgerd:local`, `openledger-autorecovery:local`, and `openledger-admin:local`. Workloads use `imagePullPolicy: Never`.
+Node image names are `docker.io/library/openledgerd:local` and `openledger-autorecovery:local`. Workloads use `imagePullPolicy: Never`.
 
 ## Deploy
 
@@ -53,7 +45,6 @@ Node image names are `docker.io/library/openledgerd:local`, `openledger-autoreco
 kubectl apply -k deploy/k8s
 kubectl -n open-ledger rollout status statefulset/oxia
 kubectl -n open-ledger rollout status statefulset/bookie
-kubectl -n open-ledger rollout status deployment/openledger-admin
 kubectl -n open-ledger get pods -o wide
 ```
 
@@ -71,7 +62,6 @@ kubectl apply -k deploy/k8s/monitoring
 
 - Oxia: `oxia-0`
 - Bookies×3: `bookie-0`…`bookie-2`, two containers per Pod; `--bookie-id` / registry use the Pod name; 1Gi PVC per replica. Primary test quorum is `E=3,Qw=3,Qa=2` (`BOOKIE_COUNT=`).
-- Admin: `openledger-admin` Deployment.
 
 ## Verify
 
@@ -80,8 +70,7 @@ kubectl -n open-ledger exec bookie-0 -c openledgerd -- /usr/local/bin/openledger
 kubectl -n open-ledger logs bookie-0 -c openledgerd
 kubectl -n open-ledger logs bookie-0 -c autorecovery
 kubectl -n open-ledger port-forward pod/bookie-0 13181:3181 13182:3182 13183:3183
-kubectl -n open-ledger port-forward svc/openledger-admin 18080:8080
-# then open http://127.0.0.1:18080/  and http://127.0.0.1:13182/
+# then open http://127.0.0.1:13182/ and http://127.0.0.1:13183/
 ```
 
 ## Fault tests

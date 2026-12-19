@@ -1072,22 +1072,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openledger-admin"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "open-ledger",
- "open-ledger-oxia",
- "prometheus",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "openledger-autorecovery"
 version = "0.1.0"
 dependencies = [

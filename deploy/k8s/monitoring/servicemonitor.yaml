@@ -37,22 +37,3 @@ spec:
     - port: ar-http
       path: /metrics
       interval: 15s
----
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: openledger-admin
-  namespace: open-ledger
-  labels:
-    release: prometheus
-spec:
-  namespaceSelector:
-    matchNames:
-      - open-ledger
-  selector:
-    matchLabels:
-      app: openledger-admin
-  endpoints:
-    - port: http
-      path: /metrics
-      interval: 15s

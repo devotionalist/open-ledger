@@ -44,8 +44,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 | `crates/open-ledger` | `Bookie`、`LocalBookie` / `MemoryBookie`、进程内 quorum client、Oxia key 布局 |
 | `crates/open-ledger-oxia` | 协调后端（Oxia / OpenKV）、registry、election、Auditor、Worker |
 | `crates/openledgerd` | Bookie 进程：Callback gRPC `:3181`（专用 WorkPool） |
-| `crates/openledger-autorecovery` | 同 Pod AutoRecovery sidecar（`:3183` 指标） |
-| `crates/openledger-admin` | 集群 UI + Oxia 协调面 gauges（`:8080`） |
+| `crates/openledger-autorecovery` | 同 Pod AutoRecovery sidecar（`:3183` 指标；每节点只报自己的 registry / AR） |
 | `proto/bookie/v1` | Bookie gRPC 定义 |
 | `deploy/k8s` | 本地 k3s 清单（含可选 `monitoring/`） |
 | `scripts/` | 集群故障与 e2e 脚本 |
@@ -71,8 +70,8 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 | Recover | fence coverage `(Qw−Qa)+1`，再向前读修 → CAS `CLOSED` |
 | Metadata | 默认 Oxia，可选 OpenKV（`COORD_BACKEND`）；`MemoryMetaStore` 仅测试 |
 | AutoRecovery | 丢 bookie → underreplicated → 本机 `recoveryAdd` + 换 ensemble |
-| 可观测性 | Bookie `:3182` + AR `:3183` + admin `:8080` Prometheus；JSON 日志（`RUST_LOG_FORMAT=json`）；gRPC span |
-| Web 管理 | 单 bookie `:3182/`；集群控制台 `:8080/`（Oxia bookies / ledgers / UR） |
+| 可观测性 | Bookie `:3182` + AR `:3183` Prometheus；集群数用 `count` / `max` 聚合；JSON 日志（`RUST_LOG_FORMAT=json`）；gRPC span |
+| Web 管理 | 单 bookie `:3182/`；AR sidecar `:3183/`（本机状态） |
 
 ## Disk layout（LocalBookie）
 

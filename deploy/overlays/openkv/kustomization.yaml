@@ -1,4 +1,4 @@
-# Switch AR + admin from Oxia to OpenKV Gateway.
+# Switch AR from Oxia to OpenKV Gateway.
 # Prereq: OpenKV in namespace `openkv` (Service `gateway:19000`).
 #
 #   kubectl apply -k deploy/overlays/openkv
@@ -9,4 +9,3 @@ resources:
   - ../../k8s
 patches:
   - path: patch-bookie-openkv.yaml
-  - path: patch-admin-openkv.yaml

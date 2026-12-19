@@ -112,7 +112,9 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         } else {
             Some(self.config.max_copy_bytes_per_tick)
         };
-        for task in list_tasks(self.coord.as_ref())? {
+        let tasks = list_tasks(self.coord.as_ref())?;
+        self.config.observer.worker_queue_seen(tasks.len() as u64);
+        for task in tasks {
             if started >= limit {
                 break;
             }
@@ -298,6 +300,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
     }
 
     /// Returns Ok(true) when the fragment copy finished; Ok(false) if byte budget exhausted.
+    #[allow(clippy::too_many_arguments)]
     fn copy_fragment(
         &self,
         meta: &LedgerMeta,

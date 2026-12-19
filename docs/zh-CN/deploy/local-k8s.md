@@ -6,8 +6,7 @@
 把 `openledgerd` + `openledger-autorecovery` 跑在本机 k3s 上，并用 Oxia 存 ledger metadata / AutoRecovery 协调状态。
 
 - `openledgerd`：gRPC `:3181`；HTTP 管理/指标 `:3182`（`/`、`/metrics`、`/ready`、`/live`）。
-- sidecar（`openledger-autorecovery`）：Oxia 注册 + Auditor/Worker；HTTP 指标/探针 `:3183`。
-- `openledger-admin`：集群 UI + 协调面 gauges，`:8080`。
+- sidecar（`openledger-autorecovery`）：Oxia 注册 + Auditor/Worker；HTTP 指标/探针 `:3183`。每台只报本机 registry 心跳、Writable、以及本机 Worker 已列出的欠副本队列长度。
 - 协调（默认）：Oxia standalone `:6648`（`COORD_BACKEND=oxia`）。
 - 可选：OpenKV Gateway `:19000`，用 `deploy/overlays/openkv`（`COORD_BACKEND=openkv`）。
 - 日志：集群内 `RUST_LOG_FORMAT=json`。
@@ -39,14 +38,7 @@ docker build -f Dockerfile.autorecovery -t openledger-autorecovery:local .
 docker save openledger-autorecovery:local | colima ssh -- sudo k3s ctr images import -
 ```
 
-### 集群管理（Docker → debian slim）
-
-```bash
-docker build -f Dockerfile.admin -t openledger-admin:local .
-docker save openledger-admin:local | colima ssh -- sudo k3s ctr images import -
-```
-
-节点镜像名：`openledgerd:local`、`openledger-autorecovery:local`、`openledger-admin:local`。工作负载使用 `imagePullPolicy: Never`。
+节点镜像名：`openledgerd:local`、`openledger-autorecovery:local`。工作负载使用 `imagePullPolicy: Never`。
 
 ## 部署
 
@@ -54,7 +46,6 @@ docker save openledger-admin:local | colima ssh -- sudo k3s ctr images import -
 kubectl apply -k deploy/k8s
 kubectl -n open-ledger rollout status statefulset/oxia
 kubectl -n open-ledger rollout status statefulset/bookie
-kubectl -n open-ledger rollout status deployment/openledger-admin
 kubectl -n open-ledger get pods -o wide
 ```
 
@@ -72,7 +63,6 @@ kubectl apply -k deploy/k8s/monitoring
 
 - Oxia：`oxia-0`
 - Bookie×3：`bookie-0`…`bookie-2`，每 Pod 两容器；`--bookie-id` / registry 用 Pod 名；每副本一块 1Gi PVC。主测试 quorum `E=3,Qw=3,Qa=2`（`BOOKIE_COUNT=`）。
-- Admin：`openledger-admin` Deployment。
 
 ## 确认
 
@@ -81,8 +71,7 @@ kubectl -n open-ledger exec bookie-0 -c openledgerd -- /usr/local/bin/openledger
 kubectl -n open-ledger logs bookie-0 -c openledgerd
 kubectl -n open-ledger logs bookie-0 -c autorecovery
 kubectl -n open-ledger port-forward pod/bookie-0 13181:3181 13182:3182 13183:3183
-kubectl -n open-ledger port-forward svc/openledger-admin 18080:8080
-# 然后打开 http://127.0.0.1:18080/ 与 http://127.0.0.1:13182/
+# 然后打开 http://127.0.0.1:13182/ 与 http://127.0.0.1:13183/
 ```
 
 ## 故障测试

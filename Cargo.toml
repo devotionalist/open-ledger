@@ -5,7 +5,6 @@ members = [
     "crates/open-ledger-oxia",
     "crates/openledgerd",
     "crates/openledger-autorecovery",
-    "crates/openledger-admin",
 ]
 default-members = ["crates/open-ledger", "crates/openledgerd"]
 

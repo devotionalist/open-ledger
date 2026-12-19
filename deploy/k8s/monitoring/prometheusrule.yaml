@@ -45,22 +45,22 @@ spec:
     - name: openledger.cluster
       rules:
         - alert: OpenLedgerAliveBookiesLow
-          expr: openledger_cluster_alive_bookies < 3
+          expr: (count(openledger_ar_registry_registered == 1) or vector(0)) < 3
           for: 3m
           labels:
             severity: critical
           annotations:
             summary: "Alive bookies below quorum floor"
-            description: "Only {{ $value }} alive bookies registered in Oxia (expected ≥ 3 for E=3 tests / ≥ 8 for full STS)."
+            description: "Only {{ $value }} bookie sidecars report a successful registry heartbeat (expected ≥ 3 for E=3 tests / ≥ 8 for full STS)."
 
         - alert: OpenLedgerUnderreplicatedStuck
           expr: |
-            openledger_cluster_underreplicated_tasks > 0
+            max(openledger_ar_underreplicated_seen) > 0
             and
-            increase(openledger_ar_tasks_completed_total[15m]) == 0
+            sum(increase(openledger_ar_tasks_completed_total[15m])) == 0
           for: 15m
           labels:
             severity: warning
           annotations:
             summary: "Under-replicated queue not draining"
-            description: "{{ $value }} UR tasks present with no AR completions in 15m."
+            description: "Workers still see {{ $value }} UR tasks with no AR completions in 15m."

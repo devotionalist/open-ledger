@@ -84,8 +84,7 @@ impl BookieInfo {
         let Some(want) = preferred.map(str::trim).filter(|s| !s.is_empty()) else {
             return true;
         };
-        self.isolation_groups.is_empty()
-            || self.isolation_groups.iter().any(|g| g == want)
+        self.isolation_groups.is_empty() || self.isolation_groups.iter().any(|g| g == want)
     }
 }
 
@@ -115,7 +114,9 @@ impl<C: CoordStore + 'static> BookieRegistry<C> {
             PutExpect::Any,
             true,
         );
-        self.observer.registry_heartbeat(result.is_ok());
+        let ok = result.is_ok();
+        self.observer
+            .registry_heartbeat_info(ok, ok && info.is_writable());
         result?;
         Ok(())
     }

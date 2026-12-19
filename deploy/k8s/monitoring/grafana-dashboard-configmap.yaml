@@ -70,16 +70,16 @@ data:
           "title": "Alive bookies",
           "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
           "targets": [
-            { "expr": "openledger_cluster_alive_bookies", "legendFormat": "alive" }
+            { "expr": "count(openledger_ar_registry_registered == 1)", "legendFormat": "alive" }
           ]
         },
         {
           "id": 6,
           "type": "stat",
-          "title": "Ledger metas",
+          "title": "Writable bookies",
           "gridPos": { "h": 4, "w": 6, "x": 6, "y": 16 },
           "targets": [
-            { "expr": "openledger_cluster_ledger_metas", "legendFormat": "ledgers" }
+            { "expr": "count(openledger_ar_bookie_writable == 1)", "legendFormat": "writable" }
           ]
         },
         {
@@ -88,7 +88,7 @@ data:
           "title": "Under-replicated",
           "gridPos": { "h": 4, "w": 6, "x": 12, "y": 16 },
           "targets": [
-            { "expr": "openledger_cluster_underreplicated_tasks", "legendFormat": "ur" }
+            { "expr": "max(openledger_ar_underreplicated_seen)", "legendFormat": "ur" }
           ]
         },
         {

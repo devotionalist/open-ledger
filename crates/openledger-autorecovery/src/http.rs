@@ -26,6 +26,12 @@ struct StatusJson {
     bookie_id: String,
     /// Whether this process currently holds Auditor leadership.
     auditor_leader: bool,
+    /// Whether this sidecar's last registry heartbeat succeeded.
+    registry_registered: bool,
+    /// Whether this bookie last registered as Writable.
+    writable: bool,
+    /// Under-replicated tasks this worker listed on the last tick.
+    underreplicated_seen: u64,
 }
 
 /// Serve `/`, `/api/v1/status`, `/metrics`, `/ready`, `/live` on a tokio runtime.
@@ -66,6 +72,9 @@ async fn api_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(StatusJson {
         bookie_id: state.bookie_id.clone(),
         auditor_leader: state.metrics.is_leader(),
+        registry_registered: state.metrics.is_registered(),
+        writable: state.metrics.is_writable(),
+        underreplicated_seen: state.metrics.underreplicated_seen(),
     })
 }
 
@@ -73,7 +82,10 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     match state.metrics.encode() {
         Ok(body) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
             body,
         )
             .into_response(),
@@ -102,7 +114,7 @@ async fn page_home(State(state): State<AppState>) -> Html<String> {
   <h1>{id}</h1>
   <p>Auditor leader: <strong class="ok">{leader}</strong></p>
   <nav><a href="/api/v1/status">JSON</a><a href="/metrics">Prometheus</a><a href="/ready">/ready</a><a href="/live">/live</a></nav>
-  <div class="card">Colocated sidecar for bookie <code>{id}</code>. Metrics cover election, registry heartbeats, under-replicated enqueue, and local worker copy progress.</div>
+  <div class="card">Colocated sidecar for bookie <code>{id}</code>. Metrics cover this node's election, registry heartbeat, and local worker copy progress.</div>
 </main></body></html>
 "##,
         id = state.bookie_id,

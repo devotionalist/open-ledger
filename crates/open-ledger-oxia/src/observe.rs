@@ -18,6 +18,15 @@ pub trait ArObserver: Send + Sync {
         let _ = ok;
     }
 
+    /// Heartbeat result plus whether this bookie registered as Writable.
+    ///
+    /// Default forwards to [`Self::registry_heartbeat`]. `writable` is meaningful
+    /// only when `ok` is true.
+    fn registry_heartbeat_info(&self, ok: bool, writable: bool) {
+        let _ = writable;
+        self.registry_heartbeat(ok);
+    }
+
     /// Auditor enqueued an under-replicated task.
     fn task_enqueued(&self, ledger_id: u64, missing_bookie: &str) {
         let _ = (ledger_id, missing_bookie);
@@ -26,6 +35,14 @@ pub trait ArObserver: Send + Sync {
     /// Worker finished one poll tick.
     fn worker_tick(&self, ready_tasks: u64, waiting_not_before: u64, lock_busy: u64) {
         let _ = (ready_tasks, waiting_not_before, lock_busy);
+    }
+
+    /// Under-replicated queue length observed by this worker on the last tick.
+    ///
+    /// Each sidecar reports the queue it already listed for local repair; scrape
+    /// aggregation uses `max()`, never `sum()`.
+    fn worker_queue_seen(&self, tasks: u64) {
+        let _ = tasks;
     }
 
     /// Worker completed a rereplicate task (ensemble no longer lists missing).

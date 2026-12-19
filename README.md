@@ -23,8 +23,7 @@ Canonical design: `open-message/docs/design/01-ledger.md`, `17-storage-vs-bookke
 | `open-ledger` | Library: types, `MemoryBookie`, `LocalBookie`, in-process quorum client |
 | `open-ledger-oxia` | Oxia / OpenKV coordination, Auditor, Worker |
 | `openledgerd` | Bookie process: Callback gRPC `:3181` (write / wait / read WorkPools) |
-| `openledger-autorecovery` | AutoRecovery sidecar (`:3183`) |
-| `openledger-admin` | Cluster UI + gauges (`:8080`) |
+| `openledger-autorecovery` | AutoRecovery sidecar (`:3183`); per-node registry / AR metrics |
 
 [中文 README](README.zh-CN.md) has the fuller capability / deploy / client-repo map.
 
