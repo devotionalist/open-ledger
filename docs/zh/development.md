@@ -1,9 +1,9 @@
 # 开发规范
 
-[English](../development.md) | [中文](./development.md)
+> Language: **中文** | [English](../en/development.md)
 
 
-设计语义以 [design.md](./design.md) 为准。文档默认英文在 `docs/`，中文镜像在 `docs/zh-CN/`。
+设计语义以 [design.md](./design.md) 为准。文档默认英文在 `docs/en/`，中文镜像在 `docs/zh/`。
 
 ## 1. 边界
 

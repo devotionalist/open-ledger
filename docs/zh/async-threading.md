@@ -1,6 +1,6 @@
 # 异步线程模型（Callback API）
 
-[English](../async-threading.md) | [中文](./async-threading.md)
+> Language: **中文** | [English](../en/async-threading.md)
 
 open-ledger Bookie gRPC 与 OpenKV 相同，采用 **Callback / 异步 reaction** 纪律（`CallbackService` + WorkPool）：接收路径只投递；Journal fsync / 盘 I/O 在工作池；纯内存 RPC 可内联完成；完成后再 Finish RPC。
 

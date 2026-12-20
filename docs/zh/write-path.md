@@ -1,6 +1,6 @@
 # 写入路径控制流
 
-[English](../write-path.md) | [中文](./write-path.md)
+> Language: **中文** | [English](../en/write-path.md)
 
 一条耐久变更（`AddEntry`，以及 create / fence 等同一套 `react_write`）从客户端到 ack 的控制流。线程角色见 [async-threading.md](./async-threading.md)；仲裁 / Qa 见 [design.md](./design.md)。
 

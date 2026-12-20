@@ -1,6 +1,6 @@
 # 故障测试
 
-[English](../../deploy/failure-tests.md) | [中文](./failure-tests.md)
+> Language: **中文** | [English](../../en/deploy/failure-tests.md)
 
 对齐 [design.md §7](../design.md#7-故障)。**用例分类**（Host / 故障 / 可用性 / 可恢复性 / 性能）见 [test-taxonomy.md](./test-taxonomy.md)。
 
@@ -75,7 +75,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 3. K8s 进程故障
 
-脚本：[`scripts/k8s-fault.sh`](../../scripts/k8s-fault.sh)。命名空间默认 `open-ledger`。
+脚本：[`scripts/k8s-fault.sh`](../../../scripts/k8s-fault.sh)。命名空间默认 `open-ledger`。
 
 | ID | 注入 | 验证 | 期望 |
 |---|---|---|---|
@@ -87,7 +87,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 4. K8s 持续写（C06）
 
-脚本：[`scripts/k8s-traffic-fault.sh`](../../scripts/k8s-traffic-fault.sh)。
+脚本：[`scripts/k8s-traffic-fault.sh`](../../../scripts/k8s-traffic-fault.sh)。
 
 | ID | 场景 | 期望 |
 |---|---|---|
@@ -95,7 +95,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 5. K8s E/Qw/Qa recover（生产矩阵）
 
-脚本：[`scripts/k8s-recover-fault.sh`](../../scripts/k8s-recover-fault.sh)  
+脚本：[`scripts/k8s-recover-fault.sh`](../../../scripts/k8s-recover-fault.sh)  
 实现：`open-ledger-client-go/integration`（`-tags=integration`，默认 3 bookie）。
 
 | ID | 用例 | Quorum | 注入 | 期望 |
@@ -114,7 +114,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 6. K8s netem / 分区（C07 / C12）
 
-脚本：[`scripts/k8s-netem-fault.sh`](../../scripts/k8s-netem-fault.sh)  
+脚本：[`scripts/k8s-netem-fault.sh`](../../../scripts/k8s-netem-fault.sh)  
 注入：Colima 上 `crictl` + `nsenter` 进 bookie netns（`tc netem` / `iptables eth0 DROP`）。
 
 | ID | 注入 | 期望 |
@@ -126,7 +126,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 7. K8s gRPC AutoRecovery（M3）
 
-脚本：[`scripts/k8s-ar-e2e.sh`](../../scripts/k8s-ar-e2e.sh)  
+脚本：[`scripts/k8s-ar-e2e.sh`](../../../scripts/k8s-ar-e2e.sh)  
 辅助：`open-ledger-client-go/cmd/ar-e2e`（seed CLOSED entries + verify recoveryAdd）。
 
 | ID | 步骤 | 期望 |

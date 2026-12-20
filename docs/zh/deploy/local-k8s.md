@@ -1,6 +1,6 @@
 # 本地 Kubernetes
 
-[English](../../deploy/local-k8s.md) | [中文](./local-k8s.md)
+> Language: **中文** | [English](../../en/deploy/local-k8s.md)
 
 
 把 `openledgerd` + `openledger-autorecovery` 跑在本机 k3s 上，并用 Oxia 存 ledger metadata / AutoRecovery 协调状态。

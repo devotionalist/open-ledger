@@ -1,8 +1,8 @@
 # `finish_mutation` step by step
 
-[English](./finish-mutation.md) | [中文](./zh-CN/finish-mutation.md)
+> Language: [中文](../zh/finish-mutation.md) | **English**
 
-What happens after journal durability ([`JournalTicket::wait`](../crates/open-ledger/src/journal.rs) → `end_off`), on the **wait pool**. For **AddEntry**, the mutate RPC Finishes after journal wait and this runs in the background; for create/fence/explicit LAC/delete it still runs before Finish. Parent flow: [write-path.md](./write-path.md). Threading: [async-threading.md](./async-threading.md).
+What happens after journal durability ([`JournalTicket::wait`](../../crates/open-ledger/src/journal.rs) → `end_off`), on the **wait pool**. For **AddEntry**, the mutate RPC Finishes after journal wait and this runs in the background; for create/fence/explicit LAC/delete it still runs before Finish. Parent flow: [write-path.md](./write-path.md). Threading: [async-threading.md](./async-threading.md).
 
 **Code:** `LocalBookie::finish_mutation` in `crates/open-ledger/src/local_bookie.rs`.
 

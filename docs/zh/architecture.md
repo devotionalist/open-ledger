@@ -1,6 +1,6 @@
 # open-ledger 架构
 
-[English](../architecture.md) | [中文](./architecture.md)
+> Language: **中文** | [English](../en/architecture.md)
 
 
 完整设计：[design.md](./design.md)。

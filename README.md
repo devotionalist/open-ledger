@@ -1,5 +1,7 @@
 # open-ledger
 
+> Language: [中文](./README-zh.md) | **English**
+
 Rust **primary store** for [open-message](../open-message): BookKeeper-style ledgers with **Journal (WAL) + ledger storage**.
 
 Broker / Metadata / subscriptions stay in open-message. This repo is only the **Bookie / LedgerStore** role — no topic concept, only `ledgerId + entryId`.
@@ -14,7 +16,7 @@ Broker / Metadata / subscriptions stay in open-message. This repo is only the **
 | Fence + Recover | `fence` / `recover` |
 | Metadata holds LedgerMeta/Index | **Not** stored here (cluster meta is open-message / OpenKV) |
 
-Canonical design: `open-message/docs/design/01-ledger.md`, `17-storage-vs-bookkeeper.md`.
+Canonical design: `open-message/docs/en/develop/design/01-ledger.md`, `17-storage-vs-bookkeeper.md`.
 
 ## Crates
 
@@ -25,7 +27,7 @@ Canonical design: `open-message/docs/design/01-ledger.md`, `17-storage-vs-bookke
 | `openledgerd` | Bookie process: Callback gRPC `:3181` (write / wait / read WorkPools) |
 | `openledger-autorecovery` | AutoRecovery sidecar (`:3183`); per-node registry / AR metrics |
 
-[中文 README](README.zh-CN.md) has the fuller capability / deploy / client-repo map.
+[中文 README](README-zh.md) has the fuller capability / deploy / client-repo map.
 
 ## Quick start
 
@@ -48,19 +50,19 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 
 ## Documentation
 
-English defaults under [`docs/`](docs/); Chinese mirrors under [`docs/zh-CN/`](docs/zh-CN/).
+Language picker: [`docs/README.md`](docs/README.md). English (default): [`docs/en/`](docs/en/README.md). Chinese: [`docs/zh/`](docs/zh/README.md).
 
 | Doc | Contents |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | Boundaries, repo map, invariants |
-| [docs/design.md](docs/design.md) | E/Qw/Qa, Bookie API, recover, AutoRecovery |
-| [docs/async-threading.md](docs/async-threading.md) | Callback gRPC + WorkPools (write / wait / read) |
-| [docs/write-path.md](docs/write-path.md) | Write-path control flow (prepare → journal force → finish) |
-| [docs/finish-mutation.md](docs/finish-mutation.md) | `finish_mutation` steps, data touched, flush blocking |
-| [docs/journal-force-state.md](docs/journal-force-state.md) | `JournalForceState` group-commit control plane |
-| [docs/development.md](docs/development.md) | Dev norms and test layers |
-| [docs/deploy/local-k8s.md](docs/deploy/local-k8s.md) | Build images, import to k3s, deploy |
-| [docs/deploy/failure-tests.md](docs/deploy/failure-tests.md) | Fault matrix and pass criteria |
+| [docs/en/architecture.md](docs/en/architecture.md) | Boundaries, repo map, invariants |
+| [docs/en/design.md](docs/en/design.md) | E/Qw/Qa, Bookie API, recover, AutoRecovery |
+| [docs/en/async-threading.md](docs/en/async-threading.md) | Callback gRPC + WorkPools (write / wait / read) |
+| [docs/en/write-path.md](docs/en/write-path.md) | Write-path control flow (prepare → journal force → finish) |
+| [docs/en/finish-mutation.md](docs/en/finish-mutation.md) | `finish_mutation` steps, data touched, flush blocking |
+| [docs/en/journal-force-state.md](docs/en/journal-force-state.md) | `JournalForceState` group-commit control plane |
+| [docs/en/development.md](docs/en/development.md) | Dev norms and test layers |
+| [docs/en/deploy/local-k8s.md](docs/en/deploy/local-k8s.md) | Build images, import to k3s, deploy |
+| [docs/en/deploy/failure-tests.md](docs/en/deploy/failure-tests.md) | Fault matrix and pass criteria |
 
 ## License
 

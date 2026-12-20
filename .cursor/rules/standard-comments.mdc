@@ -5,7 +5,7 @@ alwaysApply: true
 
 # Standard comments
 
-Comments and docs are **English** (same as `docs/` default). Prefer rustdoc over narrative `//` noise.
+Comments and docs are **English** (same as `docs/en/` default). Chinese mirrors live under `docs/zh/`. Prefer rustdoc over narrative `//` noise.
 
 ## No Chinese (hard rule)
 

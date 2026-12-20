@@ -1,6 +1,6 @@
 # `finish_mutation` 逐步说明
 
-[English](../finish-mutation.md) | [中文](./finish-mutation.md)
+> Language: **中文** | [English](../en/finish-mutation.md)
 
 在 journal 已耐久（[`JournalTicket::wait`](../../crates/open-ledger/src/journal.rs) → `end_off`）之后、mutate RPC ack 之前，于 **wait 池**上执行的步骤。总览：[write-path.md](./write-path.md)；线程角色：[async-threading.md](./async-threading.md)。
 

@@ -1,8 +1,8 @@
 # Development
 
-[English](./development.md) | [中文](./zh-CN/development.md)
+> Language: [中文](../zh/development.md) | **English**
 
-Design semantics are defined by [design.md](./design.md). Docs live only under this repo’s `docs/` (English default; Chinese under `docs/zh-CN/`).
+Design semantics are defined by [design.md](./design.md). Docs live under `docs/en/` (default) and `docs/zh/` (Chinese mirror).
 
 ## 1. Boundaries
 

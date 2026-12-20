@@ -1,6 +1,6 @@
 # `JournalForceState` — journal group commit
 
-[English](../journal-force-state.md) | [中文](./journal-force-state.md)
+> Language: **中文** | [English](../en/journal-force-state.md)
 
 OLJ1 **合批提交（group commit）** 的共享控制面：协调 append 提交方、`ol-journal-flush` 线程，以及等待方（`JournalTicket::wait` / `GroupJournal::force_all`）。挂在 `JournalShared.force: Mutex<JournalForceState>`。偏移是跨 `journal-{start}.log` 的**全局字节坐标**。
 

@@ -1,6 +1,6 @@
 # Local Kubernetes
 
-[English](./local-k8s.md) | [中文](../zh-CN/deploy/local-k8s.md)
+> Language: [中文](../../zh/deploy/local-k8s.md) | **English**
 
 Run `openledgerd` + `openledger-autorecovery` on local k3s, with Oxia holding ledger metadata and AutoRecovery coordination state.
 

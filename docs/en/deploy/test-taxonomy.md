@@ -1,6 +1,6 @@
 # Test taxonomy
 
-[English](./test-taxonomy.md) | [中文](../zh-CN/deploy/test-taxonomy.md)
+> Language: [中文](../../zh/deploy/test-taxonomy.md) | **English**
 
 Canonical classification for open-ledger verification. Matrix details and scripts: [failure-tests.md](./failure-tests.md). Latest run notes: [results-20261203.md](./results-20261203.md).
 

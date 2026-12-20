@@ -1,6 +1,6 @@
 # Write path control flow
 
-[English](./write-path.md) | [中文](./zh-CN/write-path.md)
+> Language: [中文](../zh/write-path.md) | **English**
 
 How one durable mutate (`AddEntry` and the same `react_write` shape for create / fence / …) moves from client to ack. Threading roles: [async-threading.md](./async-threading.md). Quorum / Qa: [design.md](./design.md).
 

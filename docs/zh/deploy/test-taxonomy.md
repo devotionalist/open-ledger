@@ -1,6 +1,6 @@
 # 测试用例分类
 
-[English](../../deploy/test-taxonomy.md) | [中文](./test-taxonomy.md)
+> Language: **中文** | [English](../../en/deploy/test-taxonomy.md)
 
 open-ledger 验证的规范分类。矩阵与脚本见 [failure-tests.md](./failure-tests.md)。最近跑批：[results-20261203.md](./results-20261203.md)。
 

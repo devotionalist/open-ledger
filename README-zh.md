@@ -1,8 +1,8 @@
 # open-ledger
 
-BookKeeper 风格的 **ledger 主存**：Journal（WAL）+ ledger storage。只认 `ledgerId + entryId`，不做 topic / 订阅 / cursor。
+> Language: **中文** | [English](./README.md)
 
-[English](README.md) | [中文](README.zh-CN.md)
+BookKeeper 风格的 **ledger 主存**：Journal（WAL）+ ledger storage。只认 `ledgerId + entryId`，不做 topic / 订阅 / cursor。
 
 ```text
 Client（Go / Rust / Java / TS / 本仓库 client 模块）
@@ -26,8 +26,8 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 ```
 
-本地 Colima k3s（8 bookie + Oxia + AR sidecar）见 [docs/zh-CN/deploy/local-k8s.md](docs/zh-CN/deploy/local-k8s.md)。  
-故障矩阵与脚本见 [docs/zh-CN/deploy/failure-tests.md](docs/zh-CN/deploy/failure-tests.md)：
+本地 Colima k3s（8 bookie + Oxia + AR sidecar）见 [docs/zh/deploy/local-k8s.md](docs/zh/deploy/local-k8s.md)。  
+故障矩阵与脚本见 [docs/zh/deploy/failure-tests.md](docs/zh/deploy/failure-tests.md)：
 
 ```bash
 ./scripts/k8s-fault.sh          # Pod 杀进程耐久
@@ -86,17 +86,17 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 
 ## Documentation
 
-默认英文在 [`docs/`](docs/)；中文镜像在 [`docs/zh-CN/`](docs/zh-CN/)。
+语言选择：[`docs/README.md`](docs/README.md)。默认英文 [`docs/en/`](docs/en/README.md)；中文镜像 [`docs/zh/`](docs/zh/README.md)。
 
 | 文档 | 内容 |
 |---|---|
-| [docs/zh-CN/architecture.md](docs/zh-CN/architecture.md) | 边界、仓库地图、不变量、读哪一节 |
-| [docs/zh-CN/design.md](docs/zh-CN/design.md) | E/Qw/Qa、两套状态、Bookie API、recover、AR |
-| [docs/zh-CN/async-threading.md](docs/zh-CN/async-threading.md) | Callback gRPC + 写/等/读 WorkPool |
-| [docs/zh-CN/write-path.md](docs/zh-CN/write-path.md) | 写入控制流（prepare → journal force → finish） |
-| [docs/zh-CN/development.md](docs/zh-CN/development.md) | 开发规范与测试分层 |
-| [docs/zh-CN/deploy/local-k8s.md](docs/zh-CN/deploy/local-k8s.md) | 构建镜像、导入 k3s、部署 |
-| [docs/zh-CN/deploy/failure-tests.md](docs/zh-CN/deploy/failure-tests.md) | 单元 / k8s 故障矩阵与通过标准 |
+| [docs/zh/architecture.md](docs/zh/architecture.md) | 边界、仓库地图、不变量、读哪一节 |
+| [docs/zh/design.md](docs/zh/design.md) | E/Qw/Qa、两套状态、Bookie API、recover、AR |
+| [docs/zh/async-threading.md](docs/zh/async-threading.md) | Callback gRPC + 写/等/读 WorkPool |
+| [docs/zh/write-path.md](docs/zh/write-path.md) | 写入控制流（prepare → journal force → finish） |
+| [docs/zh/development.md](docs/zh/development.md) | 开发规范与测试分层 |
+| [docs/zh/deploy/local-k8s.md](docs/zh/deploy/local-k8s.md) | 构建镜像、导入 k3s、部署 |
+| [docs/zh/deploy/failure-tests.md](docs/zh/deploy/failure-tests.md) | 单元 / k8s 故障矩阵与通过标准 |
 
 ## License
 

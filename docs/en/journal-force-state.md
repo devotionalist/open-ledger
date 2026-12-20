@@ -1,6 +1,6 @@
 # `JournalForceState` — journal group commit
 
-[English](./journal-force-state.md) | [中文](./zh-CN/journal-force-state.md)
+> Language: [中文](../zh/journal-force-state.md) | **English**
 
 Shared control plane for OLJ1 **group commit**: coordinates append submitters, the `ol-journal-flush` thread, and waiters (`JournalTicket::wait` / `GroupJournal::force_all`). Lives under `JournalShared.force: Mutex<JournalForceState>`. Offsets are **global** across `journal-{start}.log` segments.
 

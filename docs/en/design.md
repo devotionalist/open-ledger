@@ -1,6 +1,6 @@
 # open-ledger Design
 
-[English](./design.md) | [中文](./zh-CN/design.md)
+> Language: [中文](../zh/design.md) | **English**
 
 Entry summary: [architecture.md](./architecture.md).
 
@@ -154,7 +154,7 @@ Ack returns once the journal force covers the record; journal is the WAL. Entrie
 
 Because GC’d segment prefixes are discarded, wiping `ledgers/` and replaying remaining journal files cannot rebuild history that lived only in deleted segments; ledger storage is authoritative for that range.
 
-Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**. Journal callers **submit** then wait on a [`JournalTicket`](../crates/open-ledger/src/local.rs); gRPC write workers release the pool between submit and wait so other prepares can fill the batch. Add paths only mark entries dirty and return after the journal force. The journal flusher **coalesces appends into one write** then durable sync (`fdatasync`; on Linux **io_uring** linked `WRITE`+`FSYNC(DATASYNC)` when the ring is available). Entries force batches per-ledger `fdatasync` the same way. Both flushers coalesce up to `max_delay` (default **5ms**) or `max_records` (default **64**), and flush early after a ~1ms quiet slice when arrivals pause. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Ack waits for the covering **journal** force only — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`. Traffic `--writers=N` plus larger `--journal-batch-max` raises `writes_ok / journal_force`.
+Journal and `entries.bin` (+ `index.bin`) each use **group commit** with **independent** knobs and each runs a **dedicated flusher thread**. Journal callers **submit** then wait on a [`JournalTicket`](../../crates/open-ledger/src/journal.rs); gRPC write workers release the pool between submit and wait so other prepares can fill the batch. Add paths only mark entries dirty and return after the journal force. The journal flusher **coalesces appends into one write** then durable sync (`fdatasync`; on Linux **io_uring** linked `WRITE`+`FSYNC(DATASYNC)` when the ring is available). Entries force batches per-ledger `fdatasync` the same way. Both flushers coalesce up to `max_delay` (default **5ms**) or `max_records` (default **64**), and flush early after a ~1ms quiet slice when arrivals pause. `max_delay=0` forces as soon as the flusher runs (lowest serial latency). Ack waits for the covering **journal** force only — that must not be relaxed. Configure via `JournalBatch` / `EntriesBatch` and `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`. Traffic `--writers=N` plus larger `--journal-batch-max` raises `writes_ok / journal_force`.
 
 **O_DIRECT** is intentionally not on yet: OLJ1/OLE2 are variable-length, so a direct path needs sector-aligned bounce buffers and padding rules in replay. Next step after the io_uring submit path is stable under k8s load.
 
@@ -289,4 +289,4 @@ Upper layers (e.g. open-message `LedgerIndex`) may fail after `Create` succeeds,
 3. **Default:** do **not** reclaim orphans back into an Index; upper layer Creates a new ledger.  
 4. Never delete a ledger still listed in a same-generation full Index export.
 
-API: `open_ledger::{mark_orphan, reap_orphans}`. Detail: `open-message/docs/design/22-orphan-gc.md`.
+API: `open_ledger::{mark_orphan, reap_orphans}`. Detail: `open-message/docs/en/develop/design/22-orphan-gc.md`.

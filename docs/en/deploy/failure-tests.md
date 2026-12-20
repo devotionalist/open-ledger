@@ -1,6 +1,6 @@
 # Fault tests
 
-[English](./failure-tests.md) | [中文](../zh-CN/deploy/failure-tests.md)
+> Language: [中文](../../zh/deploy/failure-tests.md) | **English**
 
 Aligned with [design.md §7](../design.md#7-failures). **Case taxonomy** (Host / Fault / Availability / Recoverability / Performance): [test-taxonomy.md](./test-taxonomy.md).
 
@@ -75,7 +75,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-smoke --bookie-id bookie-0 --read
 
 ## 3. K8s process faults
 
-Script: [`scripts/k8s-fault.sh`](../../scripts/k8s-fault.sh). Namespace default `open-ledger`.
+Script: [`scripts/k8s-fault.sh`](../../../scripts/k8s-fault.sh). Namespace default `open-ledger`.
 
 | ID | Inject | Verify | Expect |
 |---|---|---|---|
@@ -87,7 +87,7 @@ Script: [`scripts/k8s-fault.sh`](../../scripts/k8s-fault.sh). Namespace default 
 
 ## 4. K8s continuous write (C06)
 
-Script: [`scripts/k8s-traffic-fault.sh`](../../scripts/k8s-traffic-fault.sh).
+Script: [`scripts/k8s-traffic-fault.sh`](../../../scripts/k8s-traffic-fault.sh).
 
 | ID | Scenario | Expect |
 |---|---|---|
@@ -95,7 +95,7 @@ Script: [`scripts/k8s-traffic-fault.sh`](../../scripts/k8s-traffic-fault.sh).
 
 ## 5. K8s E/Qw/Qa recover (production matrix)
 
-Script: [`scripts/k8s-recover-fault.sh`](../../scripts/k8s-recover-fault.sh)  
+Script: [`scripts/k8s-recover-fault.sh`](../../../scripts/k8s-recover-fault.sh)  
 Impl: `open-ledger-client-go/integration` (`-tags=integration`, default 3 bookies).
 
 | ID | Test | Quorum | Inject | Expect |
@@ -114,7 +114,7 @@ Same package also covers graceful close, old writer fenced, concurrent recover, 
 
 ## 6. K8s netem / partition (C07 / C12)
 
-Script: [`scripts/k8s-netem-fault.sh`](../../scripts/k8s-netem-fault.sh)  
+Script: [`scripts/k8s-netem-fault.sh`](../../../scripts/k8s-netem-fault.sh)  
 Inject via Colima `crictl` + `nsenter` into the bookie netns (`tc netem` / `iptables eth0 DROP`).
 
 | ID | Inject | Expect |
@@ -126,7 +126,7 @@ Unit counterparts: U15 / U16.
 
 ## 7. K8s gRPC AutoRecovery (M3)
 
-Script: [`scripts/k8s-ar-e2e.sh`](../../scripts/k8s-ar-e2e.sh)  
+Script: [`scripts/k8s-ar-e2e.sh`](../../../scripts/k8s-ar-e2e.sh)  
 Helper: `open-ledger-client-go/cmd/ar-e2e` (seed CLOSED entries + verify recoveryAdd).
 
 | ID | Steps | Expect |

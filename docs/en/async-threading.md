@@ -1,6 +1,6 @@
 # Async threading model (Callback API)
 
-[English](./async-threading.md) | [中文](./zh-CN/async-threading.md)
+> Language: [中文](../zh/async-threading.md) | **English**
 
 open-ledger Bookie gRPC follows the same **Callback / async reaction** discipline as OpenKV (`CallbackService` + WorkPool): the receive path only schedules work; disk I/O and journal fsync run off the reactor; completion finishes the RPC.
 
