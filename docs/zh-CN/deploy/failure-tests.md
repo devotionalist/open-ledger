@@ -52,7 +52,8 @@ cargo test --workspace
 | U16 | `client::partitioned_bookie_still_reaches_qa` | C12 分区掉 1 个 bookie | Qa=2 仍确认；缺席副本无该 entry |
 | U17 | `client::ensemble_change_then_drop_old_member_recovers` | M2 换 fragment 后丢旧成员 | 继续写 + recover → CLOSED 可读 |
 | U18 | `rereplicate::auditor_style_rereplicate_replaces_missing_bookie` | M3 Auditor→Worker 进程内 e2e | missing 换成 local；entry 已 recoveryAdd |
-| U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 字节预算 | 预算耗尽不 CAS；下轮可续 |
+| U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 字节预算 | 预算耗尽不 CAS；下轮从本机已有前缀续传并完成 |
+| U20 | `rereplicate::e1_inplace_completes_when_local_holds_tail` | E=1 bookie 带数据回归 | 无存活源；inplace 完成；spare 仍 `NotEnoughBookies` |
 
 **判定：** 退出码 0。
 

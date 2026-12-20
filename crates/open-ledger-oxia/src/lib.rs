@@ -17,6 +17,8 @@ pub mod auditor;
 pub mod backend;
 /// Coordination store abstraction (get/put/delete/range).
 pub mod coord;
+/// Shared fragment copy / budget resume for AutoRecovery.
+pub(crate) mod copy;
 /// Auditor leader election via an ephemeral key.
 pub mod election;
 /// Blocking gRPC client for AutoRecovery bookie RPCs.

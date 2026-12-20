@@ -270,9 +270,10 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 | Auditor election | ephemeral `/open-ledger/election/auditor`; only the leader scans for lost bookies |
 | Bookie→ledger index | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` maintained on meta create/CAS/delete; Auditor prefers this over a full `/ledgers` scan (empty index ⇒ legacy full scan) |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`; process after `lostBookieRecoveryDelay` |
-| ReplicationWorker | Grab ephemeral lock, `readEntry` from surviving ensemble members, `recoveryAdd` to the local bookie, CAS replace missing with local id |
+| ReplicationWorker | Grab ephemeral lock, `readEntry` from surviving ensemble members, `recoveryAdd` to the local bookie, CAS replace missing with local id. Entries already on the **local** bookie are skipped and do not consume the byte budget. |
 | OPEN tail segment | Wait for grace first, then fence, then replicate; do not change entryId / payload |
-| Backpressure | `max_tasks_per_tick` caps tasks per round; `entry_interval` throttles `recoveryAdd`; `max_copy_bytes_per_tick` caps bytes copied per round (when budget is exhausted, leave the task for the next round; prevents #3408-class storms) |
+| Backpressure | `max_tasks_per_tick` caps tasks per round; `entry_interval` throttles `recoveryAdd`; `max_copy_bytes_per_tick` caps **new** payload bytes copied per round. When the budget is exhausted, leave the task; the next tick resumes after the prefix already stored on that worker's bookie (prevents #3408-class storms). |
+| E=1 / no surviving source | There is no other ensemble member to copy from. The **in-place** worker (`local == missing`) completes the task when the returned bookie already holds the CLOSED tail (or the OPEN ledger exists locally). A spare worker cannot invent the missing replica and leaves `NotEnoughBookies`. |
 
 The Worker **only repairs the local bookie** (same Pod). k8s: Oxia STS×1 + bookie STS×3 (each Pod runs `openledgerd` + `openledger-autorecovery`).
 

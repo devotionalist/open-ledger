@@ -36,7 +36,7 @@ Cluster:  Fault(F/C) · Availability(A) · Recoverability(R/RC/M3) · Performanc
 | U05–U06 | Memory gaps / fence-unknown |
 | U07–U13 | Client recover / fence / hole / coverage |
 | U14–U17 | Ensemble / slow / partition / drop member |
-| U18–U19 | In-process AR rereplicate / byte budget |
+| U18–U20 | In-process AR rereplicate / byte budget resume / E=1 inplace |
 
 ### Smoke `S*` — host binary
 

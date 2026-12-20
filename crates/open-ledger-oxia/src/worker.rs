@@ -9,14 +9,12 @@ use open_ledger::{Error, LedgerMeta, LedgerMetaStore, MetaState, Result};
 use tracing::{info, warn};
 
 use crate::coord::CoordStore;
+use crate::copy::{copy_fragment, fragment_end, CopyProgress};
 use crate::grpc_bookie::RemoteBookie;
 use crate::meta_store::OxiaMetaStore;
 use crate::observe::SharedObserver;
 use crate::registry::{BookieInfo, BookieRegistry};
 use crate::task::{delete_task, list_tasks, try_lock, unlock, RereplicateTask};
-
-/// Entries fetched per `ReadEntries` RPC while copying a fragment.
-const COPY_READ_BATCH: u32 = 64;
 
 /// Worker configuration.
 #[derive(Clone)]
@@ -222,18 +220,26 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
             }
 
             let end = fragment_end(&meta, frag_idx);
+            let sources = dial_fragment_sources(
+                &meta.fragments[frag_idx].ensemble,
+                &task.missing_bookie,
+                bookies,
+                remotes,
+            );
             // Budget hit: stop before CAS and leave the task for the next tick.
-            if !self.copy_fragment(
+            if copy_fragment(
                 &meta,
                 frag_idx,
                 end,
                 local,
-                bookies,
-                remotes,
-                &task.missing_bookie,
+                &sources,
+                inplace,
+                self.config.entry_interval,
                 bytes_left,
-                copied,
-            )? {
+                &mut copied.entries,
+                &mut copied.bytes,
+            )? == CopyProgress::BudgetHit
+            {
                 self.config.observer.budget_hit(task.ledger_id);
                 return Ok(false);
             }
@@ -298,85 +304,36 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
         let _ = local.fence_ledger(task.ledger_id, &meta.master_key);
         Ok(meta)
     }
+}
 
-    /// Returns Ok(true) when the fragment copy finished; Ok(false) if byte budget exhausted.
-    #[allow(clippy::too_many_arguments)]
-    fn copy_fragment(
-        &self,
-        meta: &LedgerMeta,
-        frag_idx: usize,
-        end_inclusive: Option<u64>,
-        local: &RemoteBookie,
-        bookies: &HashMap<String, BookieInfo>,
-        remotes: &mut HashMap<String, RemoteBookie>,
-        missing: &str,
-        bytes_left: &mut Option<usize>,
-        copied: &mut CopyStats,
-    ) -> Result<bool> {
-        let frag = &meta.fragments[frag_idx];
-        let start = frag.first_entry_id;
-        let sources: Vec<&BookieInfo> = frag
-            .ensemble
-            .iter()
-            .filter(|b| b.as_str() != missing)
-            .filter_map(|b| bookies.get(b))
-            .collect();
-        if sources.is_empty() {
-            return Err(Error::NotEnoughBookies);
+/// Dial surviving ensemble members that can serve as copy sources.
+///
+/// Purpose: Build the source list for [`copy_fragment`]. Missing bookie and
+/// unreachable registry rows are omitted.
+///
+/// Steps:
+/// 1. Skip `missing` and ids absent from the alive registry.
+/// 2. Dial each remaining address once per tick via `remotes`.
+/// 3. Return the connected [`RemoteBookie`] handles (may be empty).
+fn dial_fragment_sources<'a>(
+    ensemble: &[String],
+    missing: &str,
+    bookies: &HashMap<String, BookieInfo>,
+    remotes: &'a mut HashMap<String, RemoteBookie>,
+) -> Vec<&'a RemoteBookie> {
+    let mut addrs = Vec::new();
+    for bookie_id in ensemble {
+        if bookie_id == missing {
+            continue;
         }
-
-        let mut entry_id = start;
-        while !copy_done(meta, entry_id, end_inclusive) {
-            let batch = read_batch_from_sources(remotes, &sources, meta.ledger_id, entry_id);
-            if batch.is_empty() {
-                if end_inclusive.is_some() {
-                    // Gap inside a known closed range: skip and keep scanning.
-                    entry_id += 1;
-                    continue;
-                }
-                break;
-            }
-
-            for entry in batch {
-                if entry.entry_id < entry_id {
-                    continue;
-                }
-                // Past end, or a hole on the open tail: stop (do not skip ahead).
-                if end_inclusive.is_some_and(|end| entry.entry_id > end)
-                    || (entry.entry_id > entry_id && end_inclusive.is_none())
-                {
-                    return Ok(true);
-                }
-                let nbytes = entry.payload.len();
-                if charge_byte_budget(bytes_left, nbytes) {
-                    return Ok(false);
-                }
-                local.recovery_add_entry(
-                    meta.ledger_id,
-                    entry.entry_id,
-                    entry.lac,
-                    entry.payload,
-                    &meta.master_key,
-                )?;
-                copied.entries += 1;
-                copied.bytes += nbytes as u64;
-                if !self.config.entry_interval.is_zero() {
-                    thread::sleep(self.config.entry_interval);
-                }
-                entry_id = entry.entry_id.saturating_add(1);
-            }
-
-            // Safety bound for open ledgers without end.
-            if end_inclusive.is_none() && entry_id.saturating_sub(start) > 1_000_000 {
-                warn!(
-                    ledger_id = meta.ledger_id,
-                    "open ledger copy hit safety bound"
-                );
-                break;
-            }
+        let Some(info) = bookies.get(bookie_id) else {
+            continue;
+        };
+        if remote_for(remotes, info).is_some() {
+            addrs.push(info.address.clone());
         }
-        Ok(true)
     }
+    addrs.iter().filter_map(|addr| remotes.get(addr)).collect()
 }
 
 /// Per-task copy counters reported to the observer on completion.
@@ -408,23 +365,6 @@ fn needs_local_rereplicate(
     !ensemble.iter().any(|b| b == &config.local_bookie_id)
 }
 
-/// Returns true when the budget is already exhausted (caller must not write).
-/// Otherwise charges `nbytes`, allowing one oversized entry then zeroing the budget.
-fn charge_byte_budget(budget: &mut Option<usize>, nbytes: usize) -> bool {
-    let Some(left) = budget.as_mut() else {
-        return false;
-    };
-    if *left == 0 {
-        return true;
-    }
-    if nbytes > *left {
-        *left = 0;
-    } else {
-        *left -= nbytes;
-    }
-    false
-}
-
 fn remote_for<'a>(
     remotes: &'a mut HashMap<String, RemoteBookie>,
     info: &BookieInfo,
@@ -436,55 +376,6 @@ fn remote_for<'a>(
         );
     }
     remotes.get(&info.address)
-}
-
-/// Prefer `ReadEntries` batches; fall back to single `ReadEntry` if needed.
-fn read_batch_from_sources(
-    remotes: &mut HashMap<String, RemoteBookie>,
-    sources: &[&BookieInfo],
-    ledger_id: u64,
-    from_entry_id: u64,
-) -> Vec<open_ledger::Entry> {
-    for src in sources {
-        let Some(remote) = remote_for(remotes, src) else {
-            continue;
-        };
-        if let Ok(batch) = remote.read_entries(ledger_id, from_entry_id, COPY_READ_BATCH) {
-            if !batch.is_empty() {
-                return batch;
-            }
-        }
-        // Empty batch / error: try a single read before the next source.
-        if let Ok(entry) = remote.read_entry(ledger_id, from_entry_id) {
-            return vec![entry];
-        }
-    }
-    Vec::new()
-}
-
-fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bool {
-    if let Some(end) = end_inclusive {
-        return entry_id > end;
-    }
-    match meta.state {
-        MetaState::Open => false,
-        _ if meta.last_entry_id < 0 => true,
-        _ => entry_id > meta.last_entry_id as u64,
-    }
-}
-
-fn fragment_end(meta: &LedgerMeta, frag_idx: usize) -> Option<u64> {
-    if frag_idx + 1 < meta.fragments.len() {
-        Some(
-            meta.fragments[frag_idx + 1]
-                .first_entry_id
-                .saturating_sub(1),
-        )
-    } else if meta.state == MetaState::Closed && meta.last_entry_id >= 0 {
-        Some(meta.last_entry_id as u64)
-    } else {
-        None
-    }
 }
 
 fn ledger_still_missing(meta: &LedgerMeta, missing: &str) -> bool {

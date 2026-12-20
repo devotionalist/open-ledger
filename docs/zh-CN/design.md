@@ -272,9 +272,10 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 | Auditor election | ephemeral `/open-ledger/election/auditor`；仅 leader 扫丢 bookie |
 | Bookie→ledger 索引 | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}`，meta create/CAS/delete 维护；Auditor 优先用索引（空则回退全量 `/ledgers` 扫描） |
 | Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`；`lostBookieRecoveryDelay` 后再处理 |
-| ReplicationWorker | 抢 ephemeral lock，从仍存活的 ensemble 成员 `readEntry`，对本机 bookie `recoveryAdd`，CAS 把 missing 换成 local id |
+| ReplicationWorker | 抢 ephemeral lock，从仍存活的 ensemble 成员 `readEntry`，对本机 bookie `recoveryAdd`，CAS 把 missing 换成 local id。本机 bookie **已有** 的 entry 跳过，不计入字节预算 |
 | OPEN 尾段 | 先等 grace，再 fence 再复制；不改 entryId / payload |
-| 背压 | `max_tasks_per_tick` 限制每轮任务数；`entry_interval` 节流 `recoveryAdd`；`max_copy_bytes_per_tick` 限制每轮复制字节（预算耗尽则留下 task 下轮继续，防 #3408 类风暴） |
+| 背压 | `max_tasks_per_tick` 限制每轮任务数；`entry_interval` 节流 `recoveryAdd`；`max_copy_bytes_per_tick` 限制每轮**新写入**的 payload 字节。预算耗尽则留下 task；下一轮从该 worker 本机 bookie 已有前缀之后继续（防 #3408 类风暴） |
+| E=1 / 无存活源 | ensemble 没有其它成员可拷。**原地** worker（`local == missing`）在回归 bookie 已持有 CLOSED 尾（或 OPEN 本已在本机）时完成任务。spare worker 无法凭空造出缺失副本，保持 `NotEnoughBookies` |
 
 Worker **只补本机 bookie**（同 Pod）。k8s：Oxia STS×1 + bookie STS×3（每 Pod `openledgerd` + `openledger-autorecovery`）。
 

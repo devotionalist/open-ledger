@@ -4,12 +4,10 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
-use open_ledger::{Bookie, Error, LedgerMeta, LedgerMetaStore, MetaState, Result};
+use open_ledger::{Bookie, Error, LedgerMetaStore, MetaState, Result};
 
+use crate::copy::{copy_fragment, fragment_end, CopyProgress};
 use crate::task::RereplicateTask;
-
-/// Entries fetched per `read_entries` while copying a fragment.
-const COPY_READ_BATCH: usize = 64;
 
 /// Copy missing-bookie fragments onto `local` and CAS ensemble ids (or repair in place).
 ///
@@ -61,15 +59,25 @@ pub fn rereplicate_task(
         }
 
         let end = fragment_end(&meta, frag_idx);
+        let sources: Vec<&dyn Bookie> = meta.fragments[frag_idx]
+            .ensemble
+            .iter()
+            .filter(|b| b.as_str() != task.missing_bookie)
+            .filter_map(|b| bookies.get(b).copied())
+            .collect();
+        let mut copied_entries = 0u64;
+        let mut copied_bytes = 0u64;
         if copy_fragment(
             &meta,
             frag_idx,
             end,
-            &task.missing_bookie,
             local,
-            bookies,
+            &sources,
+            inplace,
             entry_interval,
             &mut byte_budget,
+            &mut copied_entries,
+            &mut copied_bytes,
         )? == CopyProgress::BudgetHit
         {
             // Stop before CAS so a partial copy does not claim the ensemble slot.
@@ -104,17 +112,8 @@ pub fn rereplicate_task(
     Ok(changed && !ledger_still_missing(&meta, &task.missing_bookie))
 }
 
-/// Outcome of copying one fragment's entries onto the local bookie.
-#[derive(Debug, PartialEq, Eq)]
-enum CopyProgress {
-    /// Fragment copy finished for this pass (reached end bound, or stopped at first hole).
-    Done,
-    /// Byte budget exhausted; stop before ensemble CAS.
-    BudgetHit,
-}
-
 fn fence_open_sources(
-    meta: &LedgerMeta,
+    meta: &open_ledger::LedgerMeta,
     frag_idx: usize,
     missing: &str,
     local: &dyn Bookie,
@@ -131,134 +130,7 @@ fn fence_open_sources(
     let _ = local.fence_ledger(meta.ledger_id, &meta.master_key);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_fragment(
-    meta: &LedgerMeta,
-    frag_idx: usize,
-    end_inclusive: Option<u64>,
-    missing: &str,
-    local: &dyn Bookie,
-    bookies: &HashMap<String, &dyn Bookie>,
-    entry_interval: Duration,
-    byte_budget: &mut Option<usize>,
-) -> Result<CopyProgress> {
-    let frag = &meta.fragments[frag_idx];
-    let start = frag.first_entry_id;
-    let sources: Vec<&dyn Bookie> = frag
-        .ensemble
-        .iter()
-        .filter(|b| b.as_str() != missing)
-        .filter_map(|b| bookies.get(b).copied())
-        .collect();
-    if sources.is_empty() {
-        return Err(Error::NotEnoughBookies);
-    }
-
-    let mut entry_id = start;
-    while !copy_done(meta, entry_id, end_inclusive) {
-        let batch = read_batch_from_sources(&sources, meta.ledger_id, entry_id);
-        if batch.is_empty() {
-            if end_inclusive.is_some() {
-                entry_id += 1;
-                continue;
-            }
-            break;
-        }
-
-        for entry in batch {
-            if entry.entry_id < entry_id {
-                continue;
-            }
-            // Past end, or a hole on the open tail: stop (do not skip ahead).
-            if end_inclusive.is_some_and(|end| entry.entry_id > end)
-                || (entry.entry_id > entry_id && end_inclusive.is_none())
-            {
-                return Ok(CopyProgress::Done);
-            }
-            if charge_byte_budget(byte_budget, entry.payload.len()) {
-                return Ok(CopyProgress::BudgetHit);
-            }
-            local.recovery_add_entry(
-                meta.ledger_id,
-                entry.entry_id,
-                entry.lac,
-                entry.payload,
-                &meta.master_key,
-            )?;
-            if !entry_interval.is_zero() {
-                thread::sleep(entry_interval);
-            }
-            entry_id = entry.entry_id.saturating_add(1);
-        }
-
-        if end_inclusive.is_none() && entry_id.saturating_sub(start) > 1_000_000 {
-            break;
-        }
-    }
-    Ok(CopyProgress::Done)
-}
-
-/// Returns true when the budget is already exhausted (caller must not write).
-/// Otherwise charges `nbytes`, allowing one oversized entry then zeroing the budget.
-fn charge_byte_budget(budget: &mut Option<usize>, nbytes: usize) -> bool {
-    let Some(left) = budget.as_mut() else {
-        return false;
-    };
-    if *left == 0 {
-        return true;
-    }
-    if nbytes > *left {
-        *left = 0;
-    } else {
-        *left -= nbytes;
-    }
-    false
-}
-
-fn read_batch_from_sources(
-    sources: &[&dyn Bookie],
-    ledger_id: u64,
-    from_entry_id: u64,
-) -> Vec<open_ledger::Entry> {
-    for src in sources {
-        if let Ok(batch) = src.read_entries(ledger_id, from_entry_id, COPY_READ_BATCH) {
-            if !batch.is_empty() {
-                return batch;
-            }
-        }
-        if let Ok(entry) = src.read_entry(ledger_id, from_entry_id) {
-            return vec![entry];
-        }
-    }
-    Vec::new()
-}
-
-fn copy_done(meta: &LedgerMeta, entry_id: u64, end_inclusive: Option<u64>) -> bool {
-    if let Some(end) = end_inclusive {
-        return entry_id > end;
-    }
-    match meta.state {
-        MetaState::Open => false,
-        _ if meta.last_entry_id < 0 => true,
-        _ => entry_id > meta.last_entry_id as u64,
-    }
-}
-
-fn fragment_end(meta: &LedgerMeta, frag_idx: usize) -> Option<u64> {
-    if frag_idx + 1 < meta.fragments.len() {
-        Some(
-            meta.fragments[frag_idx + 1]
-                .first_entry_id
-                .saturating_sub(1),
-        )
-    } else if meta.state == MetaState::Closed && meta.last_entry_id >= 0 {
-        Some(meta.last_entry_id as u64)
-    } else {
-        None
-    }
-}
-
-fn ledger_still_missing(meta: &LedgerMeta, missing: &str) -> bool {
+fn ledger_still_missing(meta: &open_ledger::LedgerMeta, missing: &str) -> bool {
     meta.fragments
         .iter()
         .any(|f| f.ensemble.iter().any(|b| b == missing))
@@ -394,8 +266,94 @@ mod tests {
         assert!(!done);
         // First entry copied; ensemble not swapped yet (budget hit before CAS).
         assert!(b3.read_entry(2, 0).is_ok());
+        assert!(b3.read_entry(2, 1).is_err());
         let meta = metas.get(2).unwrap();
         assert!(meta.fragments[0].ensemble.iter().any(|b| b == "b2"));
+
+        // Next tick: skip the local prefix and finish the remaining entry.
+        let done = rereplicate_task(
+            &metas,
+            &task,
+            "b3",
+            &b3,
+            &map,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some(4),
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(b3.read_entry(2, 1).unwrap().payload.as_ref(), b"bbbb");
+        let meta = metas.get(2).unwrap();
+        assert!(!meta.fragments[0].ensemble.iter().any(|b| b == "b2"));
+        assert!(meta.fragments[0].ensemble.iter().any(|b| b == "b3"));
+    }
+
+    #[test]
+    fn e1_inplace_completes_when_local_holds_tail() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let b0 = MemoryBookie::new();
+        let spare = MemoryBookie::new();
+        let map: HashMap<String, &dyn Bookie> =
+            [("b0".into(), &b0 as &dyn Bookie)].into_iter().collect();
+
+        let meta = create_open_ledger(
+            &metas,
+            &map,
+            4,
+            Quorum { e: 1, qw: 1, qa: 1 },
+            vec!["b0".into()],
+            b"k",
+        )
+        .unwrap();
+        append_entry(&map, &meta, 0, -1, bytes::Bytes::from_static(b"e0")).unwrap();
+        append_entry(&map, &meta, 1, 0, bytes::Bytes::from_static(b"e1")).unwrap();
+        close_ledger(&metas, 4, 1).unwrap();
+
+        let task = RereplicateTask {
+            ledger_id: 4,
+            missing_bookie: "b0".into(),
+            from_entry_id: 0,
+            to_entry_id: -1,
+            attempts: 0,
+            not_before_unix: 0,
+        };
+        let done = rereplicate_task(
+            &metas,
+            &task,
+            "b0",
+            &b0,
+            &map,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        assert!(done);
+        assert!(metas.get(4).unwrap().fragments[0]
+            .ensemble
+            .iter()
+            .any(|b| b == "b0"));
+
+        let spare_map: HashMap<String, &dyn Bookie> = [
+            ("b0".into(), &b0 as &dyn Bookie),
+            ("spare".into(), &spare as &dyn Bookie),
+        ]
+        .into_iter()
+        .collect();
+        let err = rereplicate_task(
+            &metas,
+            &task,
+            "spare",
+            &spare,
+            &spare_map,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, open_ledger::Error::NotEnoughBookies));
     }
 
     #[test]

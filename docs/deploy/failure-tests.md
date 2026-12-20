@@ -52,7 +52,8 @@ Command: `cargo test --workspace`.
 | U16 | `client::partitioned_bookie_still_reaches_qa` | C12 drop one bookie | Qa=2 still confirms; absent replica has no entry |
 | U17 | `client::ensemble_change_then_drop_old_member_recovers` | M2 drop old member after fragment change | Continue write + recover → CLOSED readable |
 | U18 | `rereplicate::auditor_style_rereplicate_replaces_missing_bookie` | M3 Auditor→Worker in-process | Missing replaced by local; entry recoveryAdd’d |
-| U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 byte budget | Budget exhaust → no CAS; next tick resumes |
+| U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 byte budget | Budget exhaust → no CAS; next tick resumes from the local prefix and finishes |
+| U20 | `rereplicate::e1_inplace_completes_when_local_holds_tail` | E=1 bookie returns with data | No surviving source; inplace completes; spare still `NotEnoughBookies` |
 
 **Pass:** exit code 0.
 
