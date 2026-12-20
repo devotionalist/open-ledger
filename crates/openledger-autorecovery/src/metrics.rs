@@ -29,6 +29,7 @@ pub struct ArMetrics {
     copy_entries: IntCounter,
     copy_bytes: IntCounter,
     copy_seconds: Histogram,
+    rss_bytes: IntGauge,
     leader_flag: AtomicBool,
     registered_flag: AtomicBool,
     writable_flag: AtomicBool,
@@ -113,6 +114,10 @@ impl ArMetrics {
             )
             .buckets(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 60.0]),
         )?;
+        let rss_bytes = IntGauge::new(
+            "openledger_ar_rss_bytes",
+            "AutoRecovery process resident set size in bytes",
+        )?;
 
         for c in [
             Box::new(auditor_leader.clone()) as Box<dyn prometheus::core::Collector>,
@@ -132,6 +137,7 @@ impl ArMetrics {
             Box::new(copy_entries.clone()),
             Box::new(copy_bytes.clone()),
             Box::new(copy_seconds.clone()),
+            Box::new(rss_bytes.clone()),
         ] {
             registry.register(c)?;
         }
@@ -155,6 +161,7 @@ impl ArMetrics {
             copy_entries,
             copy_bytes,
             copy_seconds,
+            rss_bytes,
             leader_flag: AtomicBool::new(false),
             registered_flag: AtomicBool::new(false),
             writable_flag: AtomicBool::new(false),
@@ -184,10 +191,30 @@ impl ArMetrics {
 
     /// Encode Prometheus text.
     pub fn encode(&self) -> Result<String, prometheus::Error> {
+        self.rss_bytes.set(rss_bytes());
         let mut buf = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+/// Resident set size in bytes from `/proc/self/status`, or `0` when unavailable.
+fn rss_bytes() -> i64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let kb: i64 = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        return kb.saturating_mul(1024);
+    }
+    0
 }
 
 impl ArObserver for ArMetrics {

@@ -26,6 +26,9 @@ pub struct Metrics {
     hydrate_total: IntGauge,
     checkpoint_disk: IntGauge,
     checkpoint_writes: IntGauge,
+    disk_free: IntGauge,
+    disk_total: IntGauge,
+    rss_bytes: IntGauge,
 }
 
 impl Metrics {
@@ -100,6 +103,18 @@ impl Metrics {
             "openledger_bookie_checkpoint_writes_total",
             "Checkpoint file rewrite count since open",
         )?;
+        let disk_free = IntGauge::new(
+            "openledger_bookie_disk_free_bytes",
+            "Free bytes on this bookie's data volume",
+        )?;
+        let disk_total = IntGauge::new(
+            "openledger_bookie_disk_total_bytes",
+            "Total bytes on this bookie's data volume",
+        )?;
+        let rss_bytes = IntGauge::new(
+            "openledger_bookie_rss_bytes",
+            "Bookie process resident set size in bytes",
+        )?;
 
         for c in [
             Box::new(rpc_total.clone()) as Box<dyn prometheus::core::Collector>,
@@ -116,6 +131,9 @@ impl Metrics {
             Box::new(hydrate_total.clone()),
             Box::new(checkpoint_disk.clone()),
             Box::new(checkpoint_writes.clone()),
+            Box::new(disk_free.clone()),
+            Box::new(disk_total.clone()),
+            Box::new(rss_bytes.clone()),
         ] {
             registry.register(c)?;
         }
@@ -136,6 +154,9 @@ impl Metrics {
             hydrate_total,
             checkpoint_disk,
             checkpoint_writes,
+            disk_free,
+            disk_total,
+            rss_bytes,
         }))
     }
 
@@ -188,6 +209,17 @@ impl Metrics {
         self.hydrate_total.set(snap.hydrate_total as i64);
         self.checkpoint_disk.set(snap.checkpoint_disk as i64);
         self.checkpoint_writes.set(snap.checkpoint_writes as i64);
+        self.rss_bytes.set(rss_bytes());
+    }
+
+    /// Refresh data-volume free/total gauges. `None` leaves the previous value.
+    pub fn refresh_disk(&self, free: Option<u64>, total: Option<u64>) {
+        if let Some(v) = free {
+            self.disk_free.set(v as i64);
+        }
+        if let Some(v) = total {
+            self.disk_total.set(v as i64);
+        }
     }
 
     /// Encode Prometheus text exposition.
@@ -196,4 +228,23 @@ impl Metrics {
         TextEncoder::new().encode(&self.registry.gather(), &mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+/// Resident set size in bytes from `/proc/self/status`, or `0` when unavailable.
+fn rss_bytes() -> i64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let kb: i64 = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        return kb.saturating_mul(1024);
+    }
+    0
 }

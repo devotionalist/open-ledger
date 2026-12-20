@@ -107,6 +107,11 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
 async fn metrics_handler(State(state): State<AppState>) -> Response {
     let snap = state.bookie.admin_snapshot(0);
     state.metrics.refresh_gauges(&snap);
+    let (free, total) = match disk_usage(state.bookie.data_dir()) {
+        Some((f, t)) => (Some(f), Some(t)),
+        None => (None, None),
+    };
+    state.metrics.refresh_disk(free, total);
     match state.metrics.encode() {
         Ok(body) => (
             StatusCode::OK,
