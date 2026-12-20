@@ -42,11 +42,21 @@ docker save openledger-autorecovery:local | colima ssh -- sudo k3s ctr images im
 
 ## 部署
 
+单独部署：
+
 ```bash
 kubectl apply -k deploy/k8s
 kubectl -n open-ledger rollout status statefulset/oxia
 kubectl -n open-ledger rollout status statefulset/bookie
 kubectl -n open-ledger get pods -o wide
+```
+
+与 open-message 一起部署时，把 Oxia / bookie / AR 放进 `open-message` 命名空间：
+
+```bash
+kubectl apply -k deploy/overlays/open-message
+kubectl -n open-message rollout status statefulset/oxia
+kubectl -n open-message rollout status statefulset/bookie
 ```
 
 可选 OpenKV 协调后端（Gateway 需已可达 `openkv:19000`）：

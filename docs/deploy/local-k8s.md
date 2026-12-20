@@ -41,11 +41,21 @@ Node image names are `docker.io/library/openledgerd:local` and `openledger-autor
 
 ## Deploy
 
+Standalone:
+
 ```bash
 kubectl apply -k deploy/k8s
 kubectl -n open-ledger rollout status statefulset/oxia
 kubectl -n open-ledger rollout status statefulset/bookie
 kubectl -n open-ledger get pods -o wide
+```
+
+With open-message, put Oxia / bookie / AR in the `open-message` namespace:
+
+```bash
+kubectl apply -k deploy/overlays/open-message
+kubectl -n open-message rollout status statefulset/oxia
+kubectl -n open-message rollout status statefulset/bookie
 ```
 
 Optional OpenKV coordination backend (Gateway must already be reachable as `openkv:19000`):

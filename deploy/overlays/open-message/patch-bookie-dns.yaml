@@ -1,0 +1,23 @@
+# kustomize `namespace:` rewrites object metadata, not container args.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bookie
+  namespace: open-ledger
+spec:
+  template:
+    spec:
+      containers:
+        - name: autorecovery
+          args:
+            - --oxia=oxia.open-message.svc.cluster.local:6648
+            - --bookie-id=$(POD_NAME)
+            - --bookie-address=$(POD_NAME).bookie.open-message.svc.cluster.local:3181
+            - --local-bookie-addr=127.0.0.1:3181
+            - --local-bookie-http=127.0.0.1:3182
+            - --http=0.0.0.0:3183
+            - --lost-bookie-delay-secs=15
+            - --open-ledger-grace-secs=5
+            - --worker-max-tasks-per-tick=4
+            - --worker-entry-interval-ms=0
+            - --worker-max-copy-bytes-per-tick=67108864

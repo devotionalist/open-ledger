@@ -1,0 +1,19 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: openledger-bookie
+  namespace: open-ledger
+spec:
+  namespaceSelector:
+    matchNames:
+      - open-message
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: openledger-autorecovery
+  namespace: open-ledger
+spec:
+  namespaceSelector:
+    matchNames:
+      - open-message

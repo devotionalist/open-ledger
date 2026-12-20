@@ -1,0 +1,17 @@
+# Place Oxia / bookie / AR in the open-message namespace so an OM cluster
+# uses one Kubernetes namespace. Oxia key prefix `/open-ledger/` is unchanged.
+#
+#   kubectl apply -k deploy/overlays/open-message
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: open-message
+resources:
+  - ../../k8s
+patches:
+  - path: patch-bookie-dns.yaml
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: open-ledger

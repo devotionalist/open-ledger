@@ -1,0 +1,8 @@
+# ServiceMonitor / PrometheusRule / Grafana pack in the open-message namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: open-message
+resources:
+  - ../../k8s/monitoring
+patches:
+  - path: patch-servicemonitor-ns.yaml
