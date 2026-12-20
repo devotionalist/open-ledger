@@ -36,7 +36,7 @@ Cluster:  故障(F/C) · 可用性(A) · 可恢复性(R/RC/M3) · 性能(P)
 | U05–U06 | 内存空洞 / 未知 ledger fence |
 | U07–U13 | Client recover / fence / 洞 / coverage |
 | U14–U17 | Ensemble / 慢盘 / 分区 / 踢旧成员 |
-| U18–U20 | 进程内 AR 补副本 / 预算续传 / E=1 原地收尾 |
+| U18–U21 | 进程内 AR 补副本 / 预算续传 / E=1 原地收尾 / E=1 跳过（默认开） |
 
 ### Smoke `S*` — 本机二进制
 

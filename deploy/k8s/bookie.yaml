@@ -128,6 +128,9 @@ spec:
             - --worker-max-tasks-per-tick=4
             - --worker-entry-interval-ms=0
             - --worker-max-copy-bytes-per-tick=67108864
+            # E=1 skip underreplicated is on by default (E>1 unchanged).
+            # To restore E=1 enqueue / in-place repair:
+            # - --e1-skip-underreplicated=false
           env:
             - name: POD_NAME
               valueFrom:

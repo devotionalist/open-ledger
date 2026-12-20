@@ -54,6 +54,7 @@ cargo test --workspace
 | U18 | `rereplicate::auditor_style_rereplicate_replaces_missing_bookie` | M3 Auditor→Worker 进程内 e2e | missing 换成 local；entry 已 recoveryAdd |
 | U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 字节预算 | 预算耗尽不 CAS；下轮从本机已有前缀续传并完成 |
 | U20 | `rereplicate::e1_inplace_completes_when_local_holds_tail` | E=1 bookie 带数据回归 | 无存活源；inplace 完成；spare 仍 `NotEnoughBookies` |
+| U21 | `auditor::e1_loss_skipped_by_default` / `e1_loss_still_enqueues_when_policy_off` / `e3_loss_still_enqueues_when_e1_policy_on` | E=1 跳过（默认开） | 默认跳过 E=1；关掉开关后仍为 E=1 入队；E=3 仍入队 |
 
 **判定：** 退出码 0。
 

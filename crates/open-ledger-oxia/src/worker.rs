@@ -10,6 +10,7 @@ use tracing::{info, warn};
 
 use crate::coord::CoordStore;
 use crate::copy::{copy_fragment, fragment_end, CopyProgress};
+use crate::e1_policy::skip_e1_underreplicated;
 use crate::grpc_bookie::RemoteBookie;
 use crate::meta_store::OxiaMetaStore;
 use crate::observe::SharedObserver;
@@ -34,6 +35,10 @@ pub struct WorkerConfig {
     pub entry_interval: Duration,
     /// Max payload bytes copied per tick (`0` = unlimited). Stops mid-task to bound memory (#3408).
     pub max_copy_bytes_per_tick: usize,
+    /// When true, drop historical under-replicated tasks for `E=1` ledgers.
+    ///
+    /// Default `true` in the AutoRecovery process. `E > 1` tasks still rereplicate.
+    pub e1_skip_underreplicated: bool,
     /// Metrics / tracing sink.
     pub observer: SharedObserver,
 }
@@ -48,6 +53,7 @@ impl std::fmt::Debug for WorkerConfig {
             .field("max_tasks_per_tick", &self.max_tasks_per_tick)
             .field("entry_interval", &self.entry_interval)
             .field("max_copy_bytes_per_tick", &self.max_copy_bytes_per_tick)
+            .field("e1_skip_underreplicated", &self.e1_skip_underreplicated)
             .finish_non_exhaustive()
     }
 }
@@ -132,6 +138,33 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                 continue;
             }
             started += 1;
+            // Historical E=1 tasks: drop instead of retrying a copy with no source.
+            if self.config.e1_skip_underreplicated {
+                match self.metas.get(task.ledger_id) {
+                    Ok(meta)
+                        if skip_e1_underreplicated(self.config.e1_skip_underreplicated, &meta) =>
+                    {
+                        unlock(self.coord.as_ref(), task.ledger_id);
+                        delete_task(self.coord.as_ref(), task.ledger_id)?;
+                        info!(
+                            ledger_id = task.ledger_id,
+                            missing_bookie = %task.missing_bookie,
+                            "dropping E=1 underreplicated task"
+                        );
+                        self.config.observer.e1_task_dropped(task.ledger_id);
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        unlock(self.coord.as_ref(), task.ledger_id);
+                        warn!(%err, ledger_id = task.ledger_id, "rereplicate failed");
+                        self.config
+                            .observer
+                            .task_failed(task.ledger_id, &err.to_string());
+                        continue;
+                    }
+                }
+            }
             let started_at = std::time::Instant::now();
             let mut copied = CopyStats::default();
             let result = self.process_task(

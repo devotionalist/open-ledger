@@ -32,6 +32,16 @@ pub trait ArObserver: Send + Sync {
         let _ = (ledger_id, missing_bookie);
     }
 
+    /// Auditor skipped an E=1 ledger because `--e1-skip-underreplicated` is on.
+    fn e1_underreplicated_skipped(&self, ledger_id: u64, missing_bookie: &str) {
+        let _ = (ledger_id, missing_bookie);
+    }
+
+    /// Worker dropped a historical E=1 under-replicated task under the skip policy.
+    fn e1_task_dropped(&self, ledger_id: u64) {
+        let _ = ledger_id;
+    }
+
     /// Worker finished one poll tick.
     fn worker_tick(&self, ready_tasks: u64, waiting_not_before: u64, lock_busy: u64) {
         let _ = (ready_tasks, waiting_not_before, lock_busy);

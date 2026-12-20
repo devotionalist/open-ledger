@@ -276,6 +276,7 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 | OPEN 尾段 | 先等 grace，再 fence 再复制；不改 entryId / payload |
 | 背压 | `max_tasks_per_tick` 限制每轮任务数；`entry_interval` 节流 `recoveryAdd`；`max_copy_bytes_per_tick` 限制每轮**新写入**的 payload 字节。预算耗尽则留下 task；下一轮从该 worker 本机 bookie 已有前缀之后继续（防 #3408 类风暴） |
 | E=1 / 无存活源 | ensemble 没有其它成员可拷。**原地** worker（`local == missing`）在回归 bookie 已持有 CLOSED 尾（或 OPEN 本已在本机）时完成任务。spare worker 无法凭空造出缺失副本，保持 `NotEnoughBookies` |
+| E=1 跳过 | `--e1-skip-underreplicated` / `E1_SKIP_UNDERREPLICATED` **默认开启**。Auditor 不为 `E=1` 入队，Worker 丢掉残留的 `E=1` 任务。设为 `false` 可恢复 E=1 入队 / 原地修复。`E > 1` 仍走欠副本修复。原 bookie 带着盘回来，旧数据仍可读；盘永不回来则视为丢失。新流量由上层滚动新 ledger。 |
 
 Worker **只补本机 bookie**（同 Pod）。k8s：Oxia STS×1 + bookie STS×3（每 Pod `openledgerd` + `openledger-autorecovery`）。
 

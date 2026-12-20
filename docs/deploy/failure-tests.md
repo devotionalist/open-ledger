@@ -54,6 +54,7 @@ Command: `cargo test --workspace`.
 | U18 | `rereplicate::auditor_style_rereplicate_replaces_missing_bookie` | M3 Auditor→Worker in-process | Missing replaced by local; entry recoveryAdd’d |
 | U19 | `rereplicate::byte_budget_stops_mid_copy` | AR #3408 byte budget | Budget exhaust → no CAS; next tick resumes from the local prefix and finishes |
 | U20 | `rereplicate::e1_inplace_completes_when_local_holds_tail` | E=1 bookie returns with data | No surviving source; inplace completes; spare still `NotEnoughBookies` |
+| U21 | `auditor::e1_loss_skipped_by_default` / `e1_loss_still_enqueues_when_policy_off` / `e3_loss_still_enqueues_when_e1_policy_on` | E=1 skip (default on) | Default skips E=1; flag off still enqueues E=1; E=3 still enqueues |
 
 **Pass:** exit code 0.
 

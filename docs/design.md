@@ -274,6 +274,7 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 | OPEN tail segment | Wait for grace first, then fence, then replicate; do not change entryId / payload |
 | Backpressure | `max_tasks_per_tick` caps tasks per round; `entry_interval` throttles `recoveryAdd`; `max_copy_bytes_per_tick` caps **new** payload bytes copied per round. When the budget is exhausted, leave the task; the next tick resumes after the prefix already stored on that worker's bookie (prevents #3408-class storms). |
 | E=1 / no surviving source | There is no other ensemble member to copy from. The **in-place** worker (`local == missing`) completes the task when the returned bookie already holds the CLOSED tail (or the OPEN ledger exists locally). A spare worker cannot invent the missing replica and leaves `NotEnoughBookies`. |
+| E=1 skip | `--e1-skip-underreplicated` / `E1_SKIP_UNDERREPLICATED` is **on by default**. Auditor does not enqueue `E=1` ledgers and Worker drops leftover `E=1` tasks. Set the flag to `false` to restore E=1 enqueue / in-place repair. `E > 1` always rereplicates. If the original bookie later returns with disk, old data is still readable there; a disk that never returns is lost. Upper layers roll a new ledger for new traffic. |
 
 The Worker **only repairs the local bookie** (same Pod). k8s: Oxia STS×1 + bookie STS×3 (each Pod runs `openledgerd` + `openledger-autorecovery`).
 

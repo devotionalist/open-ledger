@@ -103,6 +103,20 @@ struct Args {
     /// Max payload bytes copied per worker tick (`0` = unlimited).
     #[arg(long, default_value = "67108864")]
     worker_max_copy_bytes_per_tick: usize,
+
+    /// Do not rereplicate `E=1` ledgers after a bookie loss (default on).
+    ///
+    /// `E > 1` still uses the normal under-replicated queue. Set
+    /// `E1_SKIP_UNDERREPLICATED=false` to restore E=1 enqueue / in-place repair.
+    #[arg(
+        long,
+        env = "E1_SKIP_UNDERREPLICATED",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    e1_skip_underreplicated: bool,
 }
 
 fn main() {
@@ -136,6 +150,7 @@ fn main() {
         isolation_groups = ?isolation_groups,
         disk_full_pct = args.disk_full_pct,
         http = %args.http,
+        e1_skip_underreplicated = args.e1_skip_underreplicated,
         "starting openledger-autorecovery"
     );
 
@@ -182,6 +197,7 @@ fn main() {
         AuditorConfig {
             lost_bookie_delay: Duration::from_secs(args.lost_bookie_delay_secs),
             scan_interval: heartbeat,
+            e1_skip_underreplicated: args.e1_skip_underreplicated,
             observer: Arc::clone(&observer),
         },
     ))
@@ -197,6 +213,7 @@ fn main() {
             max_tasks_per_tick: args.worker_max_tasks_per_tick.max(1),
             entry_interval: Duration::from_millis(args.worker_entry_interval_ms),
             max_copy_bytes_per_tick: args.worker_max_copy_bytes_per_tick,
+            e1_skip_underreplicated: args.e1_skip_underreplicated,
             observer,
         },
     ))

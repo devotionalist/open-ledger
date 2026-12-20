@@ -19,6 +19,8 @@ pub mod backend;
 pub mod coord;
 /// Shared fragment copy / budget resume for AutoRecovery.
 pub(crate) mod copy;
+/// E=1 loss policy (default on): skip under-replicated copy.
+pub mod e1_policy;
 /// Auditor leader election via an ephemeral key.
 pub mod election;
 /// Blocking gRPC client for AutoRecovery bookie RPCs.
@@ -43,6 +45,7 @@ pub mod worker;
 pub use auditor::{Auditor, AuditorConfig};
 pub use backend::{connect_coord, AnyCoord, CoordBackend};
 pub use coord::{CoordStore, KvRecord, MemoryCoordStore, PutExpect};
+pub use e1_policy::skip_e1_underreplicated;
 pub use election::AuditorElection;
 pub use grpc_bookie::RemoteBookie;
 pub use meta_store::OxiaMetaStore;

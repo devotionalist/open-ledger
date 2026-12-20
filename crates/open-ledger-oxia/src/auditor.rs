@@ -11,6 +11,7 @@ use open_ledger::{LedgerMeta, Result};
 use tracing::{info, warn};
 
 use crate::coord::CoordStore;
+use crate::e1_policy::skip_e1_underreplicated;
 use crate::observe::SharedObserver;
 use crate::registry::BookieRegistry;
 use crate::task::{enqueue_task, RereplicateTask};
@@ -22,6 +23,10 @@ pub struct AuditorConfig {
     pub lost_bookie_delay: Duration,
     /// How often to scan when leader.
     pub scan_interval: Duration,
+    /// When true, do not enqueue under-replicated tasks for `E=1` ledgers.
+    ///
+    /// Default `true`. `E > 1` is unchanged even when this is true.
+    pub e1_skip_underreplicated: bool,
     /// Metrics / tracing sink.
     pub observer: SharedObserver,
 }
@@ -31,6 +36,7 @@ impl std::fmt::Debug for AuditorConfig {
         f.debug_struct("AuditorConfig")
             .field("lost_bookie_delay", &self.lost_bookie_delay)
             .field("scan_interval", &self.scan_interval)
+            .field("e1_skip_underreplicated", &self.e1_skip_underreplicated)
             .finish_non_exhaustive()
     }
 }
@@ -40,6 +46,7 @@ impl Default for AuditorConfig {
         Self {
             lost_bookie_delay: Duration::from_secs(30),
             scan_interval: Duration::from_secs(5),
+            e1_skip_underreplicated: true,
             observer: crate::observe::noop_observer(),
         }
     }
@@ -152,6 +159,19 @@ impl<C: CoordStore + 'static> Auditor<C> {
                 }
             };
             if !ledger_uses_bookie(&meta, missing) {
+                continue;
+            }
+            // E=1 has no surviving replica to copy from. Optional policy: do not
+            // publish a task that can only retry until the original disk returns.
+            if skip_e1_underreplicated(self.config.e1_skip_underreplicated, &meta) {
+                info!(
+                    ledger_id = meta.ledger_id,
+                    missing_bookie = %missing,
+                    "skipping E=1 underreplicated mark"
+                );
+                self.config
+                    .observer
+                    .e1_underreplicated_skipped(meta.ledger_id, missing);
                 continue;
             }
             let task = RereplicateTask {
@@ -374,6 +394,103 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].missing_bookie, "b1");
         assert_eq!(tasks[0].ledger_id, 1);
+    }
+
+    #[test]
+    fn e1_loss_still_enqueues_when_policy_off() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta =
+            open_ledger::LedgerMeta::new_open(3, Quorum::ONE, vec!["b0".into()], b"k").unwrap();
+        metas.create(meta).unwrap();
+
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            Arc::new(AtomicBool::new(true)),
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                e1_skip_underreplicated: false,
+                ..AuditorConfig::default()
+            },
+        );
+        auditor.on_bookie_lost("b0").unwrap();
+        let tasks = crate::task::list_tasks(coord.as_ref()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].ledger_id, 3);
+    }
+
+    #[test]
+    fn e1_loss_skipped_by_default() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta =
+            open_ledger::LedgerMeta::new_open(6, Quorum::ONE, vec!["b0".into()], b"k").unwrap();
+        metas.create(meta).unwrap();
+
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            Arc::new(AtomicBool::new(true)),
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                ..AuditorConfig::default()
+            },
+        );
+        auditor.on_bookie_lost("b0").unwrap();
+        assert!(crate::task::list_tasks(coord.as_ref()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn e1_loss_skipped_when_policy_on() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta =
+            open_ledger::LedgerMeta::new_open(4, Quorum::ONE, vec!["b0".into()], b"k").unwrap();
+        metas.create(meta).unwrap();
+
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            Arc::new(AtomicBool::new(true)),
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                e1_skip_underreplicated: true,
+                ..AuditorConfig::default()
+            },
+        );
+        auditor.on_bookie_lost("b0").unwrap();
+        assert!(crate::task::list_tasks(coord.as_ref()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn e3_loss_still_enqueues_when_e1_policy_on() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta = open_ledger::LedgerMeta::new_open(
+            5,
+            Quorum { e: 3, qw: 3, qa: 2 },
+            vec!["b0".into(), "b1".into(), "b2".into()],
+            b"k",
+        )
+        .unwrap();
+        metas.create(meta).unwrap();
+
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            Arc::new(AtomicBool::new(true)),
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                e1_skip_underreplicated: true,
+                ..AuditorConfig::default()
+            },
+        );
+        auditor.on_bookie_lost("b1").unwrap();
+        let tasks = crate::task::list_tasks(coord.as_ref()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].ledger_id, 5);
+        assert_eq!(tasks[0].missing_bookie, "b1");
     }
 
     #[test]

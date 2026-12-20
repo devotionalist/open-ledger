@@ -18,6 +18,8 @@ pub struct ArMetrics {
     bookie_writable: IntGauge,
     underreplicated_seen: IntGauge,
     tasks_enqueued: IntCounter,
+    e1_underreplicated_skipped: IntCounter,
+    e1_tasks_dropped: IntCounter,
     worker_ready: IntCounter,
     worker_waiting: IntCounter,
     worker_lock_busy: IntCounter,
@@ -66,6 +68,14 @@ impl ArMetrics {
         let tasks_enqueued = IntCounter::new(
             "openledger_ar_tasks_enqueued_total",
             "Under-replicated tasks enqueued by Auditor",
+        )?;
+        let e1_underreplicated_skipped = IntCounter::new(
+            "openledger_ar_e1_underreplicated_skipped_total",
+            "E=1 ledgers skipped by Auditor because --e1-skip-underreplicated is on",
+        )?;
+        let e1_tasks_dropped = IntCounter::new(
+            "openledger_ar_e1_tasks_dropped_total",
+            "Historical E=1 under-replicated tasks dropped by this worker",
         )?;
         let worker_ready = IntCounter::new(
             "openledger_ar_worker_ready_tasks_total",
@@ -126,6 +136,8 @@ impl ArMetrics {
             Box::new(bookie_writable.clone()),
             Box::new(underreplicated_seen.clone()),
             Box::new(tasks_enqueued.clone()),
+            Box::new(e1_underreplicated_skipped.clone()),
+            Box::new(e1_tasks_dropped.clone()),
             Box::new(worker_ready.clone()),
             Box::new(worker_waiting.clone()),
             Box::new(worker_lock_busy.clone()),
@@ -150,6 +162,8 @@ impl ArMetrics {
             bookie_writable,
             underreplicated_seen,
             tasks_enqueued,
+            e1_underreplicated_skipped,
+            e1_tasks_dropped,
             worker_ready,
             worker_waiting,
             worker_lock_busy,
@@ -245,6 +259,14 @@ impl ArObserver for ArMetrics {
 
     fn task_enqueued(&self, _ledger_id: u64, _missing_bookie: &str) {
         self.tasks_enqueued.inc();
+    }
+
+    fn e1_underreplicated_skipped(&self, _ledger_id: u64, _missing_bookie: &str) {
+        self.e1_underreplicated_skipped.inc();
+    }
+
+    fn e1_task_dropped(&self, _ledger_id: u64) {
+        self.e1_tasks_dropped.inc();
     }
 
     fn worker_tick(&self, ready_tasks: u64, waiting_not_before: u64, lock_busy: u64) {
