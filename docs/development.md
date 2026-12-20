@@ -52,6 +52,8 @@ cargo test --workspace
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset; LocalBookie seek reads
 ```
 
+Open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Open streams each `entries.bin` for a torn tail instead of reading the whole file.
+
 ## 5. Local process and images
 
 ```bash

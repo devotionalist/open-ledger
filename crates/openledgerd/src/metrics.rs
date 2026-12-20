@@ -18,6 +18,7 @@ pub struct Metrics {
     rpc_bytes: IntCounterVec,
     journal_bytes: IntGauge,
     ledger_count: IntGauge,
+    fd_cache_ledgers: IntGauge,
     fenced_count: IntGauge,
     journal_force_total: IntGauge,
     entries_force_total: IntGauge,
@@ -71,6 +72,10 @@ impl Metrics {
             "openledger_bookie_ledgers",
             "Ledgers present on this bookie",
         )?;
+        let fd_cache_ledgers = IntGauge::new(
+            "openledger_bookie_fd_cache_ledgers",
+            "Ledgers with cached entries.bin + index.bin FDs",
+        )?;
         let fenced_count = IntGauge::new(
             "openledger_bookie_fenced_ledgers",
             "Fenced ledgers on this bookie",
@@ -123,6 +128,7 @@ impl Metrics {
             Box::new(rpc_bytes.clone()),
             Box::new(journal_bytes.clone()),
             Box::new(ledger_count.clone()),
+            Box::new(fd_cache_ledgers.clone()),
             Box::new(fenced_count.clone()),
             Box::new(journal_force_total.clone()),
             Box::new(entries_force_total.clone()),
@@ -146,6 +152,7 @@ impl Metrics {
             rpc_bytes,
             journal_bytes,
             ledger_count,
+            fd_cache_ledgers,
             fenced_count,
             journal_force_total,
             entries_force_total,
@@ -197,6 +204,7 @@ impl Metrics {
     pub fn refresh_gauges(&self, snap: &AdminSnapshot) {
         self.journal_bytes.set(snap.journal_len as i64);
         self.ledger_count.set(snap.ledger_count as i64);
+        self.fd_cache_ledgers.set(snap.fd_cache_ledgers as i64);
         self.fenced_count.set(snap.fenced_count as i64);
         self.journal_force_total
             .set(snap.journal_force_total as i64);

@@ -162,13 +162,13 @@ Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数*
 
 吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry` / recoveryAdd 对 Qa **竞速结束**（够 ack 即结论）；ensemble `createLedger`、recovery fence（每个 fragment 达到 write-quorum coverage 即可提前结束）、`readLastConfirmed`、probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 
-Bookie 热路径对内存 ledger 状态与 `entries.bin` / `index.bin` FD 缓存按 ledger **分片**（读路径复用 FD）；force 用 `fdatasync`（`sync_data`）；journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 变更 RPC 走写 WorkPool、读走独立读池；纯内存 RPC 在 reactor 内联完成。AutoRecovery 按地址复用 gRPC channel，并用 `ReadEntries` 批量复制。
+Bookie 热路径对内存 ledger 状态按 ledger **分片**，并用**进程级带上限的 LRU** 缓存打开的 `entries.bin` / `index.bin` FD（读路径复用）。缓存锁按 ledger id 分片，上限按整个进程计。默认最多缓存 **1024** 个 ledger（`openledgerd --ledger-fd-cache-max`；`0` = 不限制）。达到上限时关闭一对最久未用的 FD，下次追加或读取再打开。已被淘汰的 pair 在 force 时临时打开、`sync_data` 后关闭，不重新放入缓存。force 用 `fdatasync`（`sync_data`）。打开时对 `entries.bin` 做**流式**撕裂扫描和索引重建（读头并 skip/seek），避免把大 ledger 整文件读进 RAM。journal 段 GC 在后台线程，不挡 mutate ack。`openledgerd` 变更 RPC 走写 WorkPool、读走独立读池；纯内存 RPC 在 reactor 内联完成。AutoRecovery 按地址复用 gRPC channel，并用 `ReadEntries` 批量复制。
 
-`entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
+`entries.bin` 以 `OLE2` 开头，后面顺序追加 `entryId u64 | lac i64 | len u32 | payload`。同一 `entryId` 可出现多次（例如只更新 lac），加载时后写覆盖先写。末尾撕裂经流式扫描后截断。它不是第二份 WAL：未 checkpoint 后缀的权威耐久仍是 journal；`entries.bin` 是已 checkpoint 的本机 entry 存储，必须顺序写。
 
 `index.bin` 以 `OLI1` 开头，后面是定长 24 字节小端记录 `entryId u64 | offset u64 | lac i64`，`offset` 为对应 OLE2 记录在 `entries.bin` 中的字节偏移。同一 `entryId` 可出现多次，加载时 **后写覆盖**。索引缺失或损坏时，打开会扫描 `entries.bin` 并重建。**LocalBookie** 在耐久追加后只保留 offset（+ lac），读路径 seek，不在 RAM 中保留全部 payload；**MemoryBookie** 始终保留 payload，不使用索引。
 
-**暂缓 — 共享 EntryLogger：** BookKeeper 式「多 ledger 共用一条 entry log」**当前不做**。前提是单 bookie **不会**同时有海量*活跃* ledger；按 ledger 的 `entries.bin` / `index.bin` + FD 缓存够用。仅当线上出现 FD 压力、顺序写带宽被碎片化、或单机数千热 ledger 时再评估。若做，需一并重做盘布局、checkpoint/回放与 GC，不是热路径小改。
+**暂缓 — 共享 EntryLogger：** BookKeeper 式「多 ledger 共用一条 entry log」**当前不做**。盘布局仍按 ledger 分文件；FD LRU 限制同时打开的文件数。用 `openledger_bookie_fd_cache_ledgers` 对照 ledger 数观察。仅当线上出现写带宽被碎片化、或单机数千个同时热的 ledger 时再评估共享 log。若做，需一并重做盘布局、checkpoint/回放与 GC，不是热路径小改。
 
 ## 6. Client
 

@@ -70,6 +70,8 @@ spec:
             - --journal-batch-max=64
             - --entries-batch-ms=50
             - --entries-batch-max=64
+            # Cap open entries.bin+index.bin FD pairs (LRU). 0 = unbounded.
+            - --ledger-fd-cache-max=1024
           env:
             - name: POD_NAME
               valueFrom:

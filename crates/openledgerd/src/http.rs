@@ -27,6 +27,7 @@ struct StatusJson {
     data_dir: String,
     journal_bytes: u64,
     ledger_count: usize,
+    fd_cache_ledgers: usize,
     fenced_count: usize,
     /// Free bytes on the data volume (best-effort; omitted if unavailable).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +143,7 @@ async fn api_status(State(state): State<AppState>) -> impl IntoResponse {
         data_dir: state.bookie.data_dir().display().to_string(),
         journal_bytes: snap.journal_len,
         ledger_count: snap.ledger_count,
+        fd_cache_ledgers: snap.fd_cache_ledgers,
         fenced_count: snap.fenced_count,
         disk_free_bytes,
         disk_total_bytes,
@@ -253,6 +255,7 @@ async fn page_home(State(state): State<AppState>) -> Html<String> {
     <div class="grid">
       <div class="stat"><div class="label">Journal</div><div class="value">{journal} B</div></div>
       <div class="stat"><div class="label">Ledgers</div><div class="value">{ledgers}</div></div>
+      <div class="stat"><div class="label">FD cache</div><div class="value">{fd_cache}</div></div>
       <div class="stat"><div class="label">Fenced</div><div class="value">{fenced}</div></div>
     </div>
     <h2>Ledgers</h2>
@@ -269,6 +272,7 @@ async fn page_home(State(state): State<AppState>) -> Html<String> {
         data_dir = html_escape(&state.bookie.data_dir().display().to_string()),
         journal = snap.journal_len,
         ledgers = snap.ledger_count,
+        fd_cache = snap.fd_cache_ledgers,
         fenced = snap.fenced_count,
         truncated = truncated,
         rows = if rows.is_empty() {

@@ -53,6 +53,8 @@ cargo test --workspace
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset；LocalBookie seek 读
 ```
 
+`entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
+
 ## 5. 本地进程与镜像
 
 ```bash

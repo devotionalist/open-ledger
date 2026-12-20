@@ -33,6 +33,7 @@ mod writer;
 pub use entries::EntriesBatch;
 pub use error::{Error, Result};
 pub use journal::{JournalBatch, JournalTicket, PendingMutation};
+pub use ledger_disk::DEFAULT_LEDGER_FD_CACHE_MAX;
 pub use ledger_meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
 pub use local_bookie::{AdminSnapshot, LedgerSummary, LocalBookie};
 pub use memory_bookie::MemoryBookie;

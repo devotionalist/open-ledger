@@ -75,6 +75,8 @@ pub struct AdminSnapshot {
     pub checkpoint_disk: u64,
     /// Checkpoint file rewrite count since open.
     pub checkpoint_writes: u64,
+    /// Ledgers whose `entries.bin` + `index.bin` FDs are currently cached.
+    pub fd_cache_ledgers: usize,
 }
 
 /// Single-node bookie with durable OLJ1 journal and group commit.
@@ -85,7 +87,7 @@ pub struct LocalBookie {
     state: BookieState,
     journal: GroupJournal,
     entries: GroupEntries,
-    /// Cached ledger entries/index FDs for append + force.
+    /// Cached ledger entries/index FDs for append, seek read, and force.
     fds: Arc<LedgerFdCache>,
     /// Per-ledger FIFO apply + persist (parallel across ledgers).
     ledger_apply: LedgerApplyGate,
@@ -108,11 +110,30 @@ impl LocalBookie {
     }
 
     /// Open with explicit journal and entries group-commit batching (independent knobs).
+    ///
+    /// Uses the default cap of 1024 cached ledger FD pairs.
     pub fn open_with_batch(
         root: impl AsRef<Path>,
         bookie_id: impl Into<BookieId>,
         journal_batch: JournalBatch,
         entries_batch: EntriesBatch,
+    ) -> Result<Self> {
+        Self::open_with_storage(
+            root,
+            bookie_id,
+            journal_batch,
+            entries_batch,
+            disk::DEFAULT_LEDGER_FD_CACHE_MAX,
+        )
+    }
+
+    /// Open with batching plus a cap on cached ledger FD pairs (`0` = unbounded).
+    pub fn open_with_storage(
+        root: impl AsRef<Path>,
+        bookie_id: impl Into<BookieId>,
+        journal_batch: JournalBatch,
+        entries_batch: EntriesBatch,
+        fd_cache_max: usize,
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let bookie_id = bookie_id.into();
@@ -162,7 +183,7 @@ impl LocalBookie {
             disk::write_checkpoint(&root, tip)?;
         }
 
-        let fds = Arc::new(LedgerFdCache::new());
+        let fds = Arc::new(LedgerFdCache::with_max(fd_cache_max));
         let journal = GroupJournal::open(&jdir, active_start, tip, journal_batch)?;
         let entries = GroupEntries::new(entries_batch, Arc::clone(&fds))?;
         let ckpt = Arc::new(Mutex::new(CheckpointState::at_tip(tip)));
@@ -243,6 +264,7 @@ impl LocalBookie {
             hydrate_total: self.hydrate_total.load(Ordering::Relaxed),
             checkpoint_disk: ckpt.disk,
             checkpoint_writes: ckpt.write_count,
+            fd_cache_ledgers: self.fds.cached_ledgers(),
         }
     }
 

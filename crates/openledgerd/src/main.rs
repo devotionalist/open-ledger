@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use open_ledger::{EntriesBatch, JournalBatch, LedgerStore, LocalBookie, Quorum};
+use open_ledger::{
+    EntriesBatch, JournalBatch, LedgerStore, LocalBookie, Quorum, DEFAULT_LEDGER_FD_CACHE_MAX,
+};
 use tonic::transport::Server;
 use tracing::{info, warn};
 
@@ -75,6 +77,10 @@ struct Args {
     /// Entries flusher: force when at least this many waiters are pending.
     #[arg(long, default_value_t = 64)]
     entries_batch_max: usize,
+
+    /// Max ledgers whose `entries.bin` + `index.bin` FDs stay open (`0` = unbounded).
+    #[arg(long, default_value_t = DEFAULT_LEDGER_FD_CACHE_MAX)]
+    ledger_fd_cache_max: usize,
 
     /// Optional smoke: create ledger 1 and append one entry then exit.
     #[arg(long, default_value_t = false)]
@@ -149,13 +155,15 @@ async fn async_main() -> open_ledger::Result<()> {
         journal_max_segment_bytes = args.journal_max_segment_bytes,
         entries_batch_ms = args.entries_batch_ms,
         entries_batch_max = args.entries_batch_max,
+        ledger_fd_cache_max = args.ledger_fd_cache_max,
         "journal + entries group-commit batching"
     );
-    let bookie = Arc::new(LocalBookie::open_with_batch(
+    let bookie = Arc::new(LocalBookie::open_with_storage(
         &args.data_dir,
         args.bookie_id.clone(),
         journal_batch,
         entries_batch,
+        args.ledger_fd_cache_max,
     )?);
     let metrics = Metrics::new()
         .map_err(|e| open_ledger::Error::InvalidArgument(format!("metrics registry: {e}")))?;

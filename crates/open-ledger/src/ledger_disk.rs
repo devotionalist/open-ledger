@@ -12,15 +12,18 @@
 //! and `index.bin` once so files match memory. That path is recovery, not the
 //! write path.
 //!
-//! Hot appends keep open FDs in [`LedgerFdCache`] and force with `sync_data`
+//! Hot appends keep a process-wide LRU of open FDs in [`LedgerFdCache`]
+//! (default 1024 ledgers; `0` = unbounded) and force with `sync_data`
 //! (`fdatasync`, Linux io_uring batch when available); parent directories are
-//! synced once per force batch.
+//! synced once per force batch. Open scans `entries.bin` without holding the
+//! whole file in RAM. Reads reuse a cached pair until it is evicted.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -101,23 +104,159 @@ struct LedgerFds {
 
 const FD_SHARDS: usize = 32;
 
-/// Process-wide (per bookie) cache of ledger entry/index FDs (sharded).
+/// Default cap on ledgers whose `entries.bin` + `index.bin` FDs stay open.
+pub const DEFAULT_LEDGER_FD_CACHE_MAX: usize = 1024;
+
+/// One shard of cached ledger FDs plus LRU order (oldest at the front).
+struct FdShard {
+    map: HashMap<LedgerId, LedgerFds>,
+    lru: VecDeque<LedgerId>,
+}
+
+impl FdShard {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    /// Move `ledger_id` to the most-recently-used end.
+    fn touch(&mut self, ledger_id: LedgerId) {
+        self.lru.retain(|&id| id != ledger_id);
+        self.lru.push_back(ledger_id);
+    }
+
+    /// Drop a cached pair. Returns `true` when the pair was present.
+    fn remove(&mut self, ledger_id: LedgerId) -> bool {
+        if self.map.remove(&ledger_id).is_some() {
+            self.lru.retain(|&id| id != ledger_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close the least-recently-used pair on this shard, if any.
+    fn evict_lru(&mut self) -> bool {
+        while let Some(victim) = self.lru.pop_front() {
+            if self.map.remove(&victim).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Process-wide (per bookie) cache of ledger entry/index FDs (sharded locks, global LRU cap).
+///
+/// Each cached ledger holds two FDs. When `max_ledgers` pairs are open, inserting
+/// another closes one least-recently-used pair; the next append or read reopens it.
+/// Force of an evicted pair opens, `sync_data`s, and closes without recaching.
+/// `max_ledgers == 0` keeps every opened pair.
 pub(crate) struct LedgerFdCache {
-    shards: Box<[Mutex<HashMap<LedgerId, LedgerFds>>]>,
+    shards: Box<[Mutex<FdShard>]>,
+    /// Process-wide cap, or `None` when unbounded.
+    max_ledgers: Option<usize>,
+    /// Open pairs plus in-flight reservations for a new open.
+    cached: AtomicUsize,
+    steal_cursor: AtomicUsize,
 }
 
 impl LedgerFdCache {
-    /// Empty cache.
-    pub(crate) fn new() -> Self {
+    /// Empty cache that keeps at most `max_ledgers` open FD pairs (`0` = unbounded).
+    pub(crate) fn with_max(max_ledgers: usize) -> Self {
         let shards = (0..FD_SHARDS)
-            .map(|_| Mutex::new(HashMap::new()))
+            .map(|_| Mutex::new(FdShard::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { shards }
+        Self {
+            shards,
+            max_ledgers: (max_ledgers != 0).then_some(max_ledgers),
+            cached: AtomicUsize::new(0),
+            steal_cursor: AtomicUsize::new(0),
+        }
     }
 
-    fn shard(&self, ledger_id: LedgerId) -> &Mutex<HashMap<LedgerId, LedgerFds>> {
-        &self.shards[(ledger_id as usize) % FD_SHARDS]
+    fn shard_idx(ledger_id: LedgerId) -> usize {
+        (ledger_id as usize) % FD_SHARDS
+    }
+
+    /// How many ledgers currently hold a cached FD pair (includes in-flight opens).
+    pub(crate) fn cached_ledgers(&self) -> usize {
+        self.cached.load(Ordering::Relaxed)
+    }
+
+    /// Reserve one cache slot, or `false` when the process-wide cap is full.
+    fn try_reserve(&self) -> bool {
+        let Some(max) = self.max_ledgers else {
+            self.cached.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        loop {
+            let n = self.cached.load(Ordering::Relaxed);
+            if n >= max {
+                return false;
+            }
+            if self
+                .cached
+                .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn release_slot(&self) {
+        self.cached.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Close one cached pair on any shard so a new open can reserve a slot.
+    fn evict_one_any(&self) -> bool {
+        let start = self.steal_cursor.fetch_add(1, Ordering::Relaxed);
+        for i in 0..FD_SHARDS {
+            let idx = (start + i) % FD_SHARDS;
+            let mut g = self.shards[idx].lock().expect("ledger fd cache");
+            if g.evict_lru() {
+                self.release_slot();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lock `ledger_id`'s shard with its FD pair cached (opening / evicting as needed).
+    fn acquire(&self, root: &Path, ledger_id: LedgerId) -> Result<MutexGuard<'_, FdShard>> {
+        let idx = Self::shard_idx(ledger_id);
+        loop {
+            let mut g = self.shards[idx].lock().expect("ledger fd cache");
+            if g.map.contains_key(&ledger_id) {
+                g.touch(ledger_id);
+                return Ok(g);
+            }
+            if self.try_reserve() {
+                match open_ledger_fds(root, ledger_id) {
+                    Ok(fds) => {
+                        g.map.insert(ledger_id, fds);
+                        g.touch(ledger_id);
+                        return Ok(g);
+                    }
+                    Err(e) => {
+                        self.release_slot();
+                        return Err(e);
+                    }
+                }
+            }
+            if g.evict_lru() {
+                self.release_slot();
+                continue;
+            }
+            drop(g);
+            if !self.evict_one_any() {
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// Append one OLE2 + OLI1 record using a cached (or newly opened) FD pair.
@@ -127,12 +266,8 @@ impl LedgerFdCache {
         ledger_id: LedgerId,
         entry: &Entry,
     ) -> Result<AppendPaths> {
-        use std::collections::hash_map::Entry as MapEntry;
-        let mut g = self.shard(ledger_id).lock().expect("ledger fd cache");
-        let fds = match g.entry(ledger_id) {
-            MapEntry::Occupied(e) => e.into_mut(),
-            MapEntry::Vacant(e) => e.insert(open_ledger_fds(root, ledger_id)?),
-        };
+        let mut g = self.acquire(root, ledger_id)?;
+        let fds = g.map.get_mut(&ledger_id).expect("cached ledger fds");
         // Not O_APPEND: seek End before each write (LocalBookie gates per ledger).
         let offset = fds.entries.seek(SeekFrom::End(0))?;
         fds.entries.write_all(&encode_entry_record(entry)?)?;
@@ -145,34 +280,35 @@ impl LedgerFdCache {
         })
     }
 
-    /// Seek-read one OLE2 record via the cached entries FD (falls back to open).
+    /// Seek-read one OLE2 record, caching the FD pair (LRU) on a miss.
     pub(crate) fn read_entry_at(
         &self,
         root: &Path,
         ledger_id: LedgerId,
         offset: u64,
     ) -> Result<Entry> {
-        let mut g = self.shard(ledger_id).lock().expect("ledger fd cache");
-        if let Some(fds) = g.get_mut(&ledger_id) {
-            return read_entry_from_file(&mut fds.entries, ledger_id, offset);
-        }
-        drop(g);
-        read_entry_at(root, ledger_id, offset)
+        let mut g = self.acquire(root, ledger_id)?;
+        let fds = g.map.get_mut(&ledger_id).expect("cached ledger fds");
+        read_entry_from_file(&mut fds.entries, ledger_id, offset)
     }
 
     /// `sync_data` every path's entries+index; parent dirs once per unique dir.
     ///
     /// On Linux each ledger's entries+index pair is submitted as one io_uring
-    /// fdatasync batch when the ring is available.
+    /// fdatasync batch when the ring is available. Evicted pairs fall back to a
+    /// fresh open + `sync_data`.
     pub(crate) fn sync_entries_batch(&self, entries_paths: &[PathBuf]) -> Result<()> {
         let mut parents = HashSet::new();
         let mut fallback = Vec::new();
         for path in entries_paths {
             let ledger_id = ledger_id_from_entries_path(path)?;
-            let mut g = self.shard(ledger_id).lock().expect("ledger fd cache");
-            if let Some(fds) = g.get_mut(&ledger_id) {
+            let mut g = self.shards[Self::shard_idx(ledger_id)]
+                .lock()
+                .expect("ledger fd cache");
+            if let Some(fds) = g.map.get_mut(&ledger_id) {
                 crate::durable_io::sync_data_many(&mut [&mut fds.entries, &mut fds.index])?;
                 parents.insert(fds.dir.clone());
+                g.touch(ledger_id);
             } else {
                 fallback.push(path.clone());
             }
@@ -188,10 +324,12 @@ impl LedgerFdCache {
 
     /// Drop cached FDs when a ledger directory is removed.
     pub(crate) fn invalidate(&self, ledger_id: LedgerId) {
-        self.shard(ledger_id)
+        let mut g = self.shards[Self::shard_idx(ledger_id)]
             .lock()
-            .expect("ledger fd cache")
-            .remove(&ledger_id);
+            .expect("ledger fd cache");
+        if g.remove(ledger_id) {
+            self.release_slot();
+        }
     }
 }
 
@@ -199,9 +337,7 @@ fn read_entry_from_file(f: &mut File, ledger_id: LedgerId, offset: u64) -> Resul
     f.seek(SeekFrom::Start(offset))?;
     let mut hdr = [0u8; 20];
     f.read_exact(&mut hdr)?;
-    let entry_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-    let lac = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    let n = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let (entry_id, lac, n) = decode_ole2_header(&hdr);
     let mut payload = vec![0u8; n];
     f.read_exact(&mut payload)?;
     Ok(Entry::new(ledger_id, entry_id, lac, Bytes::from(payload)))
@@ -244,14 +380,14 @@ fn ledger_id_from_entries_path(entries_path: &Path) -> Result<LedgerId> {
         .map_err(|_| Error::Codec(format!("bad ledger directory {name}")))
 }
 
-/// Append one OLE2 entry and OLI1 index record without fsync (uncached; tests).
+/// Append one OLE2 entry and OLI1 index record without fsync (tests: one-shot cache).
 #[cfg(test)]
 pub(crate) fn append_entry_write(
     root: &Path,
     ledger_id: LedgerId,
     entry: &Entry,
 ) -> Result<AppendPaths> {
-    LedgerFdCache::new().append_entry(root, ledger_id, entry)
+    LedgerFdCache::with_max(DEFAULT_LEDGER_FD_CACHE_MAX).append_entry(root, ledger_id, entry)
 }
 
 fn sync_entries_and_index_fallback(entries_path: &Path) -> Result<()> {
@@ -270,6 +406,7 @@ fn sync_entries_and_index_fallback(entries_path: &Path) -> Result<()> {
 }
 
 /// Read one OLE2 entry at `offset` in `entries.bin`.
+#[cfg(test)]
 pub(crate) fn read_entry_at(root: &Path, ledger_id: LedgerId, offset: u64) -> Result<Entry> {
     let path = ledger_dir(root, ledger_id).join("entries.bin");
     let mut f = OpenOptions::new().read(true).open(&path)?;
@@ -357,65 +494,76 @@ fn rebuild_ledger(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<(
     write_meta(&dir, led)?;
 
     let old_entries_path = dir.join("entries.bin");
-    let old_buf = if old_entries_path.exists() {
-        Some(read_entries_complete(ledger_id, &old_entries_path)?)
+    let mut old_file = if old_entries_path.exists() {
+        Some(File::open(&old_entries_path)?)
     } else {
         None
     };
 
-    let mut entries_buf = Vec::new();
-    entries_buf.extend_from_slice(ENTRIES_MAGIC);
-    let mut index_buf = Vec::new();
-    index_buf.extend_from_slice(INDEX_MAGIC);
-    for (entry_id, slot) in &led.entries {
-        let offset = entries_buf.len() as u64;
-        if let Some(entry) = slot.to_entry(ledger_id, *entry_id) {
-            entries_buf.extend_from_slice(&encode_entry_record(&entry)?);
-            index_buf.extend_from_slice(&encode_index_record(*entry_id, offset, entry.lac));
-        } else {
-            let src_off = slot.require_offset(ledger_id, *entry_id)? as usize;
-            let old = old_buf.as_ref().ok_or_else(|| {
-                Error::InvalidArgument(format!(
-                    "ledger {ledger_id} entry {entry_id}: offset-only slot but no entries.bin"
-                ))
-            })?;
-            let record = slice_ole2_record(ledger_id, *entry_id, old, src_off)?;
-            let lac = i64::from_le_bytes(record[8..16].try_into().unwrap());
-            entries_buf.extend_from_slice(record);
-            index_buf.extend_from_slice(&encode_index_record(*entry_id, offset, lac));
+    let entries_tmp = dir.join("entries.tmp");
+    let index_tmp = dir.join("index.tmp");
+    {
+        let mut entries_out = trunc_buf_writer(&entries_tmp)?;
+        let mut index_out = trunc_buf_writer(&index_tmp)?;
+        entries_out.write_all(ENTRIES_MAGIC)?;
+        index_out.write_all(INDEX_MAGIC)?;
+        let mut offset = 4u64;
+        for (entry_id, slot) in &led.entries {
+            let (record, lac) = if let Some(entry) = slot.to_entry(ledger_id, *entry_id) {
+                (encode_entry_record(&entry)?, entry.lac)
+            } else {
+                let src_off = slot.require_offset(ledger_id, *entry_id)?;
+                let old = old_file.as_mut().ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "ledger {ledger_id} entry {entry_id}: offset-only slot but no entries.bin"
+                    ))
+                })?;
+                let record = read_ole2_record(old, ledger_id, *entry_id, src_off)?;
+                let lac = i64::from_le_bytes(record[8..16].try_into().unwrap());
+                (record, lac)
+            };
+            entries_out.write_all(&record)?;
+            index_out.write_all(&encode_index_record(*entry_id, offset, lac))?;
+            offset += record.len() as u64;
         }
+        entries_out.flush()?;
+        index_out.flush()?;
+        entries_out.get_ref().sync_all()?;
+        index_out.get_ref().sync_all()?;
     }
-    atomic_write(&dir.join("entries.bin"), &entries_buf)?;
-    atomic_write(&dir.join("index.bin"), &index_buf)?;
+    finish_atomic_rename(&entries_tmp, &dir.join("entries.bin"))?;
+    finish_atomic_rename(&index_tmp, &dir.join("index.bin"))?;
     Ok(())
 }
 
-/// One complete OLE2 record starting at `src_off` inside a torn-free entries buffer.
-fn slice_ole2_record(
+/// One complete OLE2 record starting at `src_off` in `entries.bin`.
+fn read_ole2_record(
+    f: &mut File,
     ledger_id: LedgerId,
     entry_id: EntryId,
-    buf: &[u8],
-    src_off: usize,
-) -> Result<&[u8]> {
-    if src_off + 20 > buf.len() {
-        return Err(Error::Codec(format!(
+    src_off: u64,
+) -> Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(src_off))?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr).map_err(|_| {
+        Error::Codec(format!(
             "ledger {ledger_id} entry {entry_id}: OLE2 header past EOF"
-        )));
-    }
-    let n = u32::from_le_bytes(buf[src_off + 16..src_off + 20].try_into().unwrap()) as usize;
-    let end = src_off + 20 + n;
-    if end > buf.len() {
-        return Err(Error::Codec(format!(
+        ))
+    })?;
+    let (got_id, _, n) = decode_ole2_header(&hdr);
+    let mut record = vec![0u8; 20 + n];
+    record[..20].copy_from_slice(&hdr);
+    f.read_exact(&mut record[20..]).map_err(|_| {
+        Error::Codec(format!(
             "ledger {ledger_id} entry {entry_id}: OLE2 payload past EOF"
-        )));
-    }
-    let got_id = u64::from_le_bytes(buf[src_off..src_off + 8].try_into().unwrap());
+        ))
+    })?;
     if got_id != entry_id {
         return Err(Error::Codec(format!(
             "ledger {ledger_id}: entries.bin@{src_off} has entry {got_id}, expected {entry_id}"
         )));
     }
-    Ok(&buf[src_off..end])
+    Ok(record)
 }
 
 /// Atomically write `meta.json` for `led`.
@@ -470,12 +618,12 @@ fn load_one(dir: &Path, ledger_id: LedgerId) -> Result<LedgerMem> {
         BTreeMap::new()
     } else {
         // Always truncate a torn OLE2 tail before trusting offsets.
-        let entries_buf = read_entries_complete(ledger_id, &entries_path)?;
+        truncate_torn_entries(ledger_id, &entries_path)?;
         match load_index_file(&index_path) {
             Ok(slots) => slots,
             Err(_) => {
-                // Missing/corrupt index: rebuild from the complete entries buffer.
-                let (slots, index_bytes) = index_from_entries_buf(ledger_id, &entries_buf)?;
+                // Missing/corrupt index: rebuild by scanning complete OLE2 records.
+                let (slots, index_bytes) = index_from_entries_file(ledger_id, &entries_path)?;
                 atomic_write(&index_path, &index_bytes)?;
                 slots
             }
@@ -495,72 +643,58 @@ fn load_index_file(path: &Path) -> Result<BTreeMap<EntryId, EntrySlot>> {
     if !path.exists() {
         return Err(Error::Codec("index.bin missing".into()));
     }
-    let buf = fs::read(path)?;
-    if buf.len() < 4 || &buf[..4] != INDEX_MAGIC {
+    let len = fs::metadata(path)?.len();
+    if len < 4 {
         return Err(Error::Codec("index.bin magic".into()));
     }
-    if (buf.len() - 4) % INDEX_REC_LEN != 0 {
+    if (len - 4) % INDEX_REC_LEN as u64 != 0 {
         return Err(Error::Codec("index.bin torn or corrupt".into()));
     }
+    let mut f = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)?;
+    if &magic != INDEX_MAGIC {
+        return Err(Error::Codec("index.bin magic".into()));
+    }
+    let nrec = (len - 4) / INDEX_REC_LEN as u64;
     let mut out = BTreeMap::new();
-    let mut i = 4;
-    while i + INDEX_REC_LEN <= buf.len() {
-        let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-        let offset = u64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap());
-        let lac = i64::from_le_bytes(buf[i + 16..i + 24].try_into().unwrap());
-        i += INDEX_REC_LEN;
+    let mut rec = [0u8; INDEX_REC_LEN];
+    for _ in 0..nrec {
+        f.read_exact(&mut rec)?;
+        let entry_id = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let lac = i64::from_le_bytes(rec[16..24].try_into().unwrap());
         out.insert(entry_id, EntrySlot::with_offset(lac, offset));
     }
     Ok(out)
 }
 
-/// Read `entries.bin`, truncate a torn tail if present, return the complete buffer.
-fn read_entries_complete(ledger_id: LedgerId, path: &Path) -> Result<Vec<u8>> {
-    let mut buf = fs::read(path)?;
-    let scanned = scan_entries(ledger_id, &buf)?;
+/// Scan `entries.bin` and truncate a torn OLE2 tail if present.
+fn truncate_torn_entries(ledger_id: LedgerId, path: &Path) -> Result<()> {
+    let scanned = walk_entries_file(ledger_id, path, TornTail::Truncate, |_, _, _| Ok(()))?;
     if scanned.torn_tail {
         let f = OpenOptions::new().write(true).open(path)?;
         f.set_len(scanned.good_len)?;
         f.sync_all()?;
-        buf.truncate(scanned.good_len as usize);
     }
-    Ok(buf)
+    Ok(())
 }
 
 /// Build offset slots + a fresh `index.bin` buffer from a complete OLE2 file.
 ///
-/// `buf` must already be torn-tail free ([`read_entries_complete`]).
-fn index_from_entries_buf(
+/// `path` must already be torn-tail free ([`truncate_torn_entries`]).
+fn index_from_entries_file(
     ledger_id: LedgerId,
-    buf: &[u8],
+    path: &Path,
 ) -> Result<(BTreeMap<EntryId, EntrySlot>, Vec<u8>)> {
-    if buf.len() < 4 || &buf[..4] != ENTRIES_MAGIC {
-        return Err(Error::Codec(format!(
-            "ledger {ledger_id} entries.bin magic"
-        )));
-    }
     let mut slots = BTreeMap::new();
-    let mut index_buf = Vec::with_capacity(4 + ((buf.len() - 4) / 20) * INDEX_REC_LEN);
+    let mut index_buf = Vec::new();
     index_buf.extend_from_slice(INDEX_MAGIC);
-    let mut i = 4usize;
-    while i < buf.len() {
-        if buf.len() - i < 20 {
-            return Err(Error::Codec(format!("ledger {ledger_id} torn entries.bin")));
-        }
-        let offset = i as u64;
-        let entry_id = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-        let lac = i64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap());
-        let n = u32::from_le_bytes(buf[i + 16..i + 20].try_into().unwrap()) as usize;
-        i += 20;
-        if buf.len() - i < n {
-            return Err(Error::Codec(format!(
-                "ledger {ledger_id} torn entry payload"
-            )));
-        }
-        i += n;
+    walk_entries_file(ledger_id, path, TornTail::Error, |entry_id, offset, lac| {
         slots.insert(entry_id, EntrySlot::with_offset(lac, offset));
         index_buf.extend_from_slice(&encode_index_record(entry_id, offset, lac));
-    }
+        Ok(())
+    })?;
     Ok((slots, index_buf))
 }
 
@@ -572,48 +706,91 @@ struct EntriesScan {
     torn_tail: bool,
 }
 
-/// Scan for complete OLE2 records; bad magic is a hard error.
-fn scan_entries(ledger_id: LedgerId, buf: &[u8]) -> Result<EntriesScan> {
-    if buf.is_empty() {
-        return Ok(EntriesScan {
-            good_len: 0,
-            torn_tail: false,
-        });
+/// How a sequential OLE2 walk treats a torn tail.
+#[derive(Clone, Copy)]
+enum TornTail {
+    /// Open scan: stop and report `good_len`.
+    Truncate,
+    /// Index rebuild: a torn record is a codec error.
+    Error,
+}
+
+/// Stream complete OLE2 records without loading the whole file.
+///
+/// Bad magic is always a hard error. Payload bytes are skipped, not buffered.
+fn walk_entries_file(
+    ledger_id: LedgerId,
+    path: &Path,
+    torn: TornTail,
+    mut on_record: impl FnMut(EntryId, u64, i64) -> Result<()>,
+) -> Result<EntriesScan> {
+    let len = fs::metadata(path)?.len();
+    if len < 4 {
+        return match (torn, len) {
+            (TornTail::Truncate, 0) => Ok(EntriesScan {
+                good_len: 0,
+                torn_tail: false,
+            }),
+            (TornTail::Truncate, _) => Ok(EntriesScan {
+                good_len: 0,
+                torn_tail: true,
+            }),
+            (TornTail::Error, _) => Err(Error::Codec(format!(
+                "ledger {ledger_id} entries.bin magic"
+            ))),
+        };
     }
-    if buf.len() < 4 {
-        return Ok(EntriesScan {
-            good_len: 0,
-            torn_tail: true,
-        });
-    }
-    if &buf[..4] != ENTRIES_MAGIC {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)?;
+    if &magic != ENTRIES_MAGIC {
         return Err(Error::Codec(format!(
             "ledger {ledger_id} entries.bin magic"
         )));
     }
-    let mut i = 4usize;
-    let mut good = 4usize;
-    while i < buf.len() {
-        if buf.len() - i < 20 {
-            return Ok(EntriesScan {
-                good_len: good as u64,
-                torn_tail: true,
-            });
+    let mut offset = 4u64;
+    let mut hdr = [0u8; 20];
+    while offset < len {
+        if len - offset < 20 {
+            return match torn {
+                TornTail::Truncate => Ok(EntriesScan {
+                    good_len: offset,
+                    torn_tail: true,
+                }),
+                TornTail::Error => {
+                    Err(Error::Codec(format!("ledger {ledger_id} torn entries.bin")))
+                }
+            };
         }
-        let n = u32::from_le_bytes(buf[i + 16..i + 20].try_into().unwrap()) as usize;
-        if buf.len() - (i + 20) < n {
-            return Ok(EntriesScan {
-                good_len: good as u64,
-                torn_tail: true,
-            });
+        f.read_exact(&mut hdr)?;
+        let (entry_id, lac, n) = decode_ole2_header(&hdr);
+        let n = n as u64;
+        if len - (offset + 20) < n {
+            return match torn {
+                TornTail::Truncate => Ok(EntriesScan {
+                    good_len: offset,
+                    torn_tail: true,
+                }),
+                TornTail::Error => Err(Error::Codec(format!(
+                    "ledger {ledger_id} torn entry payload"
+                ))),
+            };
         }
-        i += 20 + n;
-        good = i;
+        on_record(entry_id, offset, lac)?;
+        f.seek(SeekFrom::Current(n as i64))?;
+        offset += 20 + n;
     }
     Ok(EntriesScan {
-        good_len: good as u64,
+        good_len: offset,
         torn_tail: false,
     })
+}
+
+fn decode_ole2_header(hdr: &[u8; 20]) -> (EntryId, i64, usize) {
+    let entry_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let lac = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let n = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    (entry_id, lac, n)
 }
 
 /// Encode one entry record (`entry_id` + `lac` + len + payload).
@@ -641,6 +818,17 @@ fn ledger_dir(root: &Path, ledger_id: LedgerId) -> PathBuf {
     root.join("ledgers").join(ledger_id.to_string())
 }
 
+/// Truncating buffered writer used for rebuild temp files.
+fn trunc_buf_writer(path: &Path) -> Result<BufWriter<File>> {
+    Ok(BufWriter::new(
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?,
+    ))
+}
+
 /// Write via temp file + rename, then fsync the parent directory.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
@@ -653,7 +841,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    finish_atomic_rename(&tmp, path)
+}
+
+/// Rename `tmp` onto `path` and fsync the parent directory.
+fn finish_atomic_rename(tmp: &Path, path: &Path) -> Result<()> {
+    fs::rename(tmp, path)?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }
@@ -759,7 +952,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         persist_meta(root, 4, &empty_led(b"k")).unwrap();
-        let cache = LedgerFdCache::new();
+        let cache = LedgerFdCache::with_max(DEFAULT_LEDGER_FD_CACHE_MAX);
         let e = Entry::new(4, 0, -1, Bytes::from_static(b"cached"));
         let paths = cache.append_entry(root, 4, &e).unwrap();
         let got = cache.read_entry_at(root, 4, paths.offset).unwrap();
@@ -768,5 +961,57 @@ mod tests {
         cache.invalidate(4);
         let again = cache.read_entry_at(root, 4, paths.offset).unwrap();
         assert_eq!(again.payload.as_ref(), b"cached");
+    }
+
+    #[test]
+    fn fd_cache_lru_evicts_and_rereads() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Process-wide cap of 1: a second ledger on another shard still evicts.
+        let cache = LedgerFdCache::with_max(1);
+        persist_meta(root, 1, &empty_led(b"k")).unwrap();
+        persist_meta(root, 2, &empty_led(b"k")).unwrap();
+        let e1 = Entry::new(1, 0, -1, Bytes::from_static(b"one"));
+        let e2 = Entry::new(2, 0, -1, Bytes::from_static(b"two"));
+        let p1 = cache.append_entry(root, 1, &e1).unwrap();
+        assert_eq!(cache.cached_ledgers(), 1);
+        let p2 = cache.append_entry(root, 2, &e2).unwrap();
+        assert_eq!(cache.cached_ledgers(), 1);
+        cache
+            .sync_entries_batch(&[p1.entries.clone(), p2.entries.clone()])
+            .unwrap();
+        let got1 = cache.read_entry_at(root, 1, p1.offset).unwrap();
+        assert_eq!(got1.payload.as_ref(), b"one");
+        let got2 = cache.read_entry_at(root, 2, p2.offset).unwrap();
+        assert_eq!(got2.payload.as_ref(), b"two");
+        assert_eq!(cache.cached_ledgers(), 1);
+    }
+
+    #[test]
+    fn torn_entries_tail_is_truncated_on_load() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        persist_meta(root, 5, &empty_led(b"k")).unwrap();
+        let e = Entry::new(5, 0, -1, Bytes::from_static(b"ok"));
+        let paths = append_entry_write(root, 5, &e).unwrap();
+        let entries_path = ledger_dir(root, 5).join("entries.bin");
+        let good_len = fs::metadata(&entries_path).unwrap().len();
+        {
+            let mut f = OpenOptions::new().append(true).open(&entries_path).unwrap();
+            f.write_all(b"torn").unwrap();
+        }
+        assert!(fs::metadata(&entries_path).unwrap().len() > good_len);
+
+        let state = load_ledgers(root).unwrap();
+        let led = state.get_cloned(5).unwrap();
+        assert_eq!(led.entries[&0].offset, Some(paths.offset));
+        assert_eq!(fs::metadata(&entries_path).unwrap().len(), good_len);
+        assert_eq!(
+            read_entry_at(root, 5, paths.offset)
+                .unwrap()
+                .payload
+                .as_ref(),
+            b"ok"
+        );
     }
 }
