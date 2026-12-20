@@ -41,12 +41,19 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 ```text
 {data_dir}/
   bookie_id
+  storage_mode                     # files (default) | shared-log
   journal/journal-{start}.log   # segmented WAL (BK-style)
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
+  # files:
   ledgers/{ledgerId}/entries.bin   # OLE2 payloads
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset (+ lac)
+  # shared-log:
+  index-rocksdb/
+  entrylog/{id}.log
 ```
+
+Select with `openledgerd --ledger-storage=files|shared-log`.
 
 ## Documentation
 

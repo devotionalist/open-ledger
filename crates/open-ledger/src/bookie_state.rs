@@ -24,8 +24,10 @@ const STATE_SHARDS: usize = 32;
 pub(crate) struct EntrySlot {
     /// Piggybacked LastAddConfirmed on this entry.
     pub lac: i64,
-    /// Byte offset of the OLE2 record in `entries.bin` (`None` for memory-only).
+    /// Byte offset of the record (`None` for memory-only).
     pub offset: Option<u64>,
+    /// Shared-log id for storage mode 3; `0` means this ledger's `entries.bin`.
+    pub log_id: u64,
     /// Payload bytes when retained in RAM (`None` ⇒ read via [`Self::offset`]).
     pub payload: Option<Bytes>,
 }
@@ -36,15 +38,22 @@ impl EntrySlot {
         Self {
             lac,
             offset: None,
+            log_id: 0,
             payload: Some(payload),
         }
     }
 
     /// Index-backed slot after LocalBookie open or post-persist clear.
     pub(crate) fn with_offset(lac: i64, offset: u64) -> Self {
+        Self::with_loc(lac, 0, offset)
+    }
+
+    /// Index-backed slot with an explicit shared-log id (`0` = `entries.bin`).
+    pub(crate) fn with_loc(lac: i64, log_id: u64, offset: u64) -> Self {
         Self {
             lac,
             offset: Some(offset),
+            log_id,
             payload: None,
         }
     }
@@ -238,12 +247,12 @@ impl BookieState {
         })
     }
 
-    /// Disk offset for hydrate, or `None` if payload already present / entry absent.
-    pub(crate) fn hydrate_offset(
+    /// Durable location for hydrate (`log_id`, offset), or `None` if payload is present / entry absent.
+    pub(crate) fn hydrate_loc(
         &self,
         ledger_id: LedgerId,
         entry_id: EntryId,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, u64)>> {
         let g = self.lock_shard(ledger_id);
         let led = g.get(&ledger_id).ok_or(Error::NotFound(ledger_id))?;
         let Some(slot) = led.entries.get(&entry_id) else {
@@ -252,7 +261,10 @@ impl BookieState {
         if slot.payload.is_some() {
             return Ok(None);
         }
-        Ok(Some(slot.require_offset(ledger_id, entry_id)?))
+        Ok(Some((
+            slot.log_id,
+            slot.require_offset(ledger_id, entry_id)?,
+        )))
     }
 
     /// `Ok(true)` means the caller must persist `rec`. `Ok(false)` is an idempotent no-op.
@@ -476,17 +488,18 @@ impl BookieState {
         self.with_ledger(ledger_id, |led| led.fenced)
     }
 
-    /// After LocalBookie persists an add, record offset and drop payload from RAM.
-    pub(crate) fn set_entry_disk_loc(
+    /// Record durable location after persist (`log_id` `0` = per-ledger `entries.bin`).
+    pub(crate) fn set_entry_disk_log(
         &self,
         ledger_id: LedgerId,
         entry_id: EntryId,
+        log_id: u64,
         offset: u64,
         lac: i64,
     ) -> Result<()> {
         self.with_ledger_mut(ledger_id, |led| {
             led.entries
-                .insert(entry_id, EntrySlot::with_offset(lac, offset));
+                .insert(entry_id, EntrySlot::with_loc(lac, log_id, offset));
         })
     }
 

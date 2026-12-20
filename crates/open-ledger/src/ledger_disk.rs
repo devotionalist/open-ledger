@@ -86,12 +86,44 @@ pub(crate) fn load_ledgers(root: &Path) -> Result<BookieState> {
 
 /// Persist meta and create empty entries/index headers if needed.
 pub(crate) fn persist_meta(root: &Path, ledger_id: LedgerId, led: &LedgerMem) -> Result<()> {
+    persist_meta_layout(root, ledger_id, led, true, true)
+}
+
+/// Persist `meta.json` and optional `entries.bin` / `index.bin` headers.
+pub(crate) fn persist_meta_layout(
+    root: &Path,
+    ledger_id: LedgerId,
+    led: &LedgerMem,
+    entries: bool,
+    index: bool,
+) -> Result<()> {
     let dir = ledger_dir(root, ledger_id);
     fs::create_dir_all(&dir)?;
     write_meta(&dir, led)?;
-    ensure_entries_header(&dir.join("entries.bin"))?;
-    ensure_index_header(&dir.join("index.bin"))?;
+    if entries {
+        ensure_entries_header(&dir.join("entries.bin"))?;
+    }
+    if index {
+        ensure_index_header(&dir.join("index.bin"))?;
+    }
     Ok(())
+}
+
+/// Load `meta.json` for one ledger directory.
+pub(crate) fn load_ledger_meta(dir: &Path) -> Result<LedgerMem> {
+    let raw = fs::read_to_string(dir.join("meta.json"))?;
+    let meta: DiskMeta = serde_json::from_str(&raw).map_err(|e| Error::Codec(e.to_string()))?;
+    Ok(LedgerMem {
+        master_key: meta.master_key,
+        fenced: meta.fenced,
+        explicit_lac: meta.explicit_lac,
+        entries: BTreeMap::new(),
+    })
+}
+
+/// Path of `root/ledgers/{ledger_id}` (crate-visible for other storage modes).
+pub(crate) fn ledger_dir_path(root: &Path, ledger_id: LedgerId) -> PathBuf {
+    ledger_dir(root, ledger_id)
 }
 
 /// Open `entries.bin` + `index.bin` handles for hot append / `sync_data`.

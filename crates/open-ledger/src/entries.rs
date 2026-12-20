@@ -1,6 +1,6 @@
-//! Ledger `entries.bin` / `index.bin` group flush (`ol-entries-flush`).
+//! Ledger storage group flush (`ol-entries-flush`).
 //!
-//! Journal is the WAL; this module catches entries/index durability up
+//! Journal is the WAL; this module catches ledger-file durability up
 //! asynchronously after ack (see [`GroupEntries::mark_dirty`]).
 
 use std::collections::HashSet;
@@ -15,7 +15,7 @@ use crate::flush_coalesce::{
     coalesce_group_commit, validate_batch_max, HasGroupCommitFlags, DEFAULT_BATCH_DELAY,
     DEFAULT_BATCH_MAX_RECORDS,
 };
-use crate::ledger_disk::LedgerFdCache;
+use crate::ledger_storage::LedgerStorage;
 
 /// Entries (`entries.bin` + `index.bin`) group-commit batching for a dedicated flusher.
 ///
@@ -78,19 +78,19 @@ pub(crate) struct EntriesShared {
     batch: EntriesBatch,
     force_total: AtomicU64,
     force_waiters_sum: AtomicU64,
-    fds: Arc<LedgerFdCache>,
+    storage: Arc<LedgerStorage>,
     /// Runs after a successful force when no dirty paths remain (checkpoint / GC).
     after_force_ok: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
-/// Group `sync_data` over dirty `entries.bin` (+ sibling `index.bin`) via a dedicated flusher.
+/// Group `sync_data` over dirty ledger files via a dedicated flusher.
 pub(crate) struct GroupEntries {
     inner: Arc<EntriesShared>,
     flusher: Option<JoinHandle<()>>,
 }
 
 impl GroupEntries {
-    pub(crate) fn new(batch: EntriesBatch, fds: Arc<LedgerFdCache>) -> Result<Self> {
+    pub(crate) fn new(batch: EntriesBatch, storage: Arc<LedgerStorage>) -> Result<Self> {
         let batch = batch.validated()?;
         let inner = Arc::new(EntriesShared {
             force: Mutex::new(EntriesForceState {
@@ -106,7 +106,7 @@ impl GroupEntries {
             batch,
             force_total: AtomicU64::new(0),
             force_waiters_sum: AtomicU64::new(0),
-            fds,
+            storage,
             after_force_ok: Mutex::new(None),
         });
         let worker = Arc::clone(&inner);
@@ -211,7 +211,7 @@ impl EntriesShared {
                 (paths, sync_to, batch_len)
             };
 
-            let sync_res = self.fds.sync_entries_batch(&paths);
+            let sync_res = self.storage.sync_batch(&paths);
 
             let hook = {
                 let mut st = self.force.lock().expect("entries force");

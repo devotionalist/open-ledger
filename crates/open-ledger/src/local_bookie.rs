@@ -16,7 +16,9 @@ use crate::journal::{
     self, list_journal_segments, scan_journal_dir, GroupJournal, JournalBatch, JournalTicket,
     PendingMutation,
 };
-use crate::ledger_disk::{self as disk, LedgerFdCache};
+use crate::ledger_disk::{self as disk};
+use crate::ledger_storage::LedgerStorage;
+use crate::storage_mode::{resolve_mode, LedgerStorageMode};
 use crate::store::{Bookie, LedgerStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, Quorum};
 
@@ -29,8 +31,8 @@ const LEDGER_STORE_KEY: &[u8] = b"ledger-store-key";
 enum EntryFetch {
     /// Payload still in RAM.
     Cached(Entry),
-    /// Seek `entries.bin` at this OLE2 offset.
-    Seek(u64),
+    /// Seek the durable record (`log_id` `0` = this ledger's `entries.bin`).
+    Seek { log_id: u64, offset: u64 },
 }
 
 /// Per-ledger row for admin / metrics snapshots.
@@ -87,8 +89,8 @@ pub struct LocalBookie {
     state: BookieState,
     journal: GroupJournal,
     entries: GroupEntries,
-    /// Cached ledger entries/index FDs for append, seek read, and force.
-    fds: Arc<LedgerFdCache>,
+    /// Per-ledger files or shared logs + RocksDB index.
+    storage: Arc<LedgerStorage>,
     /// Per-ledger FIFO apply + persist (parallel across ledgers).
     ledger_apply: LedgerApplyGate,
     /// Serialize checkpoint after data durability, in journal-offset order.
@@ -128,6 +130,9 @@ impl LocalBookie {
     }
 
     /// Open with batching plus a cap on cached ledger FD pairs (`0` = unbounded).
+    ///
+    /// Honors `{data_dir}/storage_mode` when present; otherwise uses
+    /// [`LedgerStorageMode::Files`].
     pub fn open_with_storage(
         root: impl AsRef<Path>,
         bookie_id: impl Into<BookieId>,
@@ -135,10 +140,35 @@ impl LocalBookie {
         entries_batch: EntriesBatch,
         fd_cache_max: usize,
     ) -> Result<Self> {
+        let root_ref = root.as_ref();
+        let mode =
+            crate::storage_mode::read_mode_cookie(root_ref)?.unwrap_or(LedgerStorageMode::Files);
+        Self::open_with_mode(
+            root_ref,
+            bookie_id,
+            journal_batch,
+            entries_batch,
+            fd_cache_max,
+            mode,
+        )
+    }
+
+    /// Open with batching, FD-cache cap, and a requested storage layout.
+    ///
+    /// An existing `{data_dir}/storage_mode` cookie must match `storage_mode`.
+    pub fn open_with_mode(
+        root: impl AsRef<Path>,
+        bookie_id: impl Into<BookieId>,
+        journal_batch: JournalBatch,
+        entries_batch: EntriesBatch,
+        fd_cache_max: usize,
+        storage_mode: LedgerStorageMode,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let bookie_id = bookie_id.into();
         fs::create_dir_all(root.join("journal"))?;
         fs::create_dir_all(root.join("ledgers"))?;
+        let storage_mode = resolve_mode(&root, storage_mode)?;
 
         let cookie_path = root.join("bookie_id");
         if cookie_path.exists() {
@@ -157,7 +187,8 @@ impl LocalBookie {
         let segs = list_journal_segments(&jdir)?;
         let active_start = segs.last().map(|(s, _)| *s).unwrap_or(0);
 
-        let state = disk::load_ledgers(&root)?;
+        let storage = Arc::new(LedgerStorage::open(&root, storage_mode, fd_cache_max)?);
+        let state = storage.load_state()?;
         let mut checkpoint = disk::read_checkpoint(&root)?;
         // GC may leave the first segment starting above 0; checkpoint past tip is corrupt.
         if tip == 0 && checkpoint != 0 {
@@ -177,15 +208,13 @@ impl LocalBookie {
             replayed = true;
         }
         if replayed {
-            // Stream rebuild: copy OLE2 bytes for offset-only slots (no full hydrate).
-            disk::rebuild_ledgers(&root, &state)?;
-            disk::reload_index_slots(&root, &state)?;
+            // Stream rebuild: copy record bytes for offset-only slots (no full hydrate).
+            storage.rebuild_after_replay(&state)?;
             disk::write_checkpoint(&root, tip)?;
         }
 
-        let fds = Arc::new(LedgerFdCache::with_max(fd_cache_max));
         let journal = GroupJournal::open(&jdir, active_start, tip, journal_batch)?;
-        let entries = GroupEntries::new(entries_batch, Arc::clone(&fds))?;
+        let entries = GroupEntries::new(entries_batch, Arc::clone(&storage))?;
         let ckpt = Arc::new(Mutex::new(CheckpointState::at_tip(tip)));
         {
             let ckpt_hook = Arc::clone(&ckpt);
@@ -210,7 +239,7 @@ impl LocalBookie {
             state,
             journal,
             entries,
-            fds,
+            storage,
             ledger_apply: LedgerApplyGate::new(),
             ckpt,
             hydrate_total: AtomicU64::new(0),
@@ -264,7 +293,7 @@ impl LocalBookie {
             hydrate_total: self.hydrate_total.load(Ordering::Relaxed),
             checkpoint_disk: ckpt.disk,
             checkpoint_writes: ckpt.write_count,
-            fd_cache_ledgers: self.fds.cached_ledgers(),
+            fd_cache_ledgers: self.storage.cached_ledgers(),
         }
     }
 
@@ -463,12 +492,17 @@ impl LocalBookie {
             })?;
             match slot.to_entry(ledger_id, entry_id) {
                 Some(entry) => Ok(EntryFetch::Cached(entry)),
-                None => Ok(EntryFetch::Seek(slot.require_offset(ledger_id, entry_id)?)),
+                None => Ok(EntryFetch::Seek {
+                    log_id: slot.log_id,
+                    offset: slot.require_offset(ledger_id, entry_id)?,
+                }),
             }
         })??;
         match fetch {
             EntryFetch::Cached(entry) => Ok(entry),
-            EntryFetch::Seek(off) => self.fds.read_entry_at(&self.root, ledger_id, off),
+            EntryFetch::Seek { log_id, offset } => {
+                self.storage.read_loc(ledger_id, entry_id, log_id, offset)
+            }
         }
     }
 
@@ -487,27 +521,33 @@ impl LocalBookie {
                     .take(max)
                     .map(|(id, slot)| match slot.to_entry(ledger_id, *id) {
                         Some(entry) => Ok((*id, EntryFetch::Cached(entry))),
-                        None => Ok((*id, EntryFetch::Seek(slot.require_offset(ledger_id, *id)?))),
+                        None => Ok((
+                            *id,
+                            EntryFetch::Seek {
+                                log_id: slot.log_id,
+                                offset: slot.require_offset(ledger_id, *id)?,
+                            },
+                        )),
                     })
                     .collect()
             })??;
-        let mut seeks: Vec<(EntryId, u64)> = fetches
+        let mut seeks: Vec<(EntryId, u64, u64)> = fetches
             .iter()
             .filter_map(|(id, f)| match f {
-                EntryFetch::Seek(off) => Some((*id, *off)),
+                EntryFetch::Seek { log_id, offset } => Some((*id, *log_id, *offset)),
                 EntryFetch::Cached(_) => None,
             })
             .collect();
-        seeks.sort_by_key(|(_, off)| *off);
+        seeks.sort_by_key(|(_, log_id, off)| (*log_id, *off));
         let mut from_disk = HashMap::with_capacity(seeks.len());
-        for (id, offset) in seeks {
-            from_disk.insert(id, self.fds.read_entry_at(&self.root, ledger_id, offset)?);
+        for (id, log_id, offset) in seeks {
+            from_disk.insert(id, self.storage.read_loc(ledger_id, id, log_id, offset)?);
         }
         let mut out = Vec::with_capacity(fetches.len());
         for (id, fetch) in fetches {
             match fetch {
                 EntryFetch::Cached(entry) => out.push(entry),
-                EntryFetch::Seek(_) => out.push(from_disk.remove(&id).expect("seek result")),
+                EntryFetch::Seek { .. } => out.push(from_disk.remove(&id).expect("seek result")),
             }
         }
         Ok(out)
@@ -649,7 +689,7 @@ impl LocalBookie {
                     .state
                     .get_cloned(*ledger_id)
                     .ok_or(Error::NotFound(*ledger_id))?;
-                disk::persist_meta(&self.root, *ledger_id, &led)?;
+                self.storage.persist_meta(*ledger_id, &led)?;
                 Ok(None)
             }
             Rec::Add {
@@ -661,15 +701,14 @@ impl LocalBookie {
             } => {
                 // Rec already carries the durable payload applied to memory.
                 let entry = Entry::new(*ledger_id, *entry_id, *lac, payload.clone());
-                let paths = self.fds.append_entry(&self.root, *ledger_id, &entry)?;
+                let loc = self.storage.append_entry(*ledger_id, &entry)?;
                 self.remember_payload(*ledger_id, *entry_id, payload.clone());
                 self.state
-                    .set_entry_disk_loc(*ledger_id, *entry_id, paths.offset, *lac)?;
-                Ok(Some(paths.entries))
+                    .set_entry_disk_log(*ledger_id, *entry_id, loc.log_id, loc.offset, *lac)?;
+                Ok(Some(loc.path))
             }
             Rec::Delete { ledger_id } => {
-                self.fds.invalidate(*ledger_id);
-                disk::remove_ledger_dir(&self.root, *ledger_id)?;
+                self.storage.delete_ledger(*ledger_id)?;
                 Ok(None)
             }
         }
@@ -680,10 +719,10 @@ impl LocalBookie {
         if let Some(p) = self.recall_payload(ledger_id, entry_id) {
             let _ = self.state.install_payload(ledger_id, entry_id, p);
         }
-        let Some(offset) = self.state.hydrate_offset(ledger_id, entry_id)? else {
+        let Some((log_id, offset)) = self.state.hydrate_loc(ledger_id, entry_id)? else {
             return Ok(());
         };
-        let entry = self.fds.read_entry_at(&self.root, ledger_id, offset)?;
+        let entry = self.storage.read_loc(ledger_id, entry_id, log_id, offset)?;
         self.state
             .install_payload(ledger_id, entry_id, entry.payload)?;
         self.hydrate_total.fetch_add(1, Ordering::Relaxed);
@@ -896,6 +935,11 @@ mod tests {
     fn open_sync(dir: &Path, id: impl Into<BookieId>) -> LocalBookie {
         let (j, e) = sync_batches();
         LocalBookie::open_with_batch(dir, id, j, e).unwrap()
+    }
+
+    fn open_sync_mode(dir: &Path, id: impl Into<BookieId>, mode: LedgerStorageMode) -> LocalBookie {
+        let (j, e) = sync_batches();
+        LocalBookie::open_with_mode(dir, id, j, e, disk::DEFAULT_LEDGER_FD_CACHE_MAX, mode).unwrap()
     }
 
     #[test]
@@ -1427,5 +1471,80 @@ mod tests {
             after.entries_force_total > before.entries_force_total,
             "entries_force_total must increase after flush"
         );
+    }
+
+    #[test]
+    fn shared_log_append_reopen_and_delete() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        {
+            let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::SharedLog);
+            b.create_ledger(1, key).unwrap();
+            b.create_ledger(2, key).unwrap();
+            for i in 0..8u64 {
+                b.add_entry(1, i, i as i64 - 1, Bytes::from(format!("a{i}")), key)
+                    .unwrap();
+                b.add_entry(2, i, i as i64 - 1, Bytes::from(format!("b{i}")), key)
+                    .unwrap();
+            }
+            assert!(!dir.path().join("ledgers/1/entries.bin").exists());
+            assert!(!dir.path().join("ledgers/1/index.bin").exists());
+            assert!(dir.path().join("index-rocksdb").exists());
+            assert!(dir.path().join("entrylog").exists());
+            b.delete_ledger(2).unwrap();
+            b.flush().unwrap();
+        }
+        let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::SharedLog);
+        assert_eq!(b.read_entry(1, 3).unwrap().payload.as_ref(), b"a3");
+        assert!(matches!(b.read_entries(2, 0, 1), Err(Error::NotFound(2))));
+        assert_eq!(b.last_entry_id(1).unwrap(), 7);
+    }
+
+    #[test]
+    fn shared_log_replay_from_journal_alone() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        {
+            let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::SharedLog);
+            b.create_ledger(1, key).unwrap();
+            b.add_entry(1, 0, -1, Bytes::from_static(b"a"), key)
+                .unwrap();
+            b.add_entry(1, 1, 0, Bytes::from_static(b"b"), key).unwrap();
+            b.flush().unwrap();
+        }
+        for name in ["ledgers", "entrylog", "index-rocksdb"] {
+            let p = dir.path().join(name);
+            if p.exists() {
+                fs::remove_dir_all(&p).unwrap();
+            }
+        }
+        fs::create_dir_all(dir.path().join("ledgers")).unwrap();
+        fs::write(
+            dir.path().join("journal").join("checkpoint"),
+            0u64.to_le_bytes(),
+        )
+        .unwrap();
+        let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::SharedLog);
+        assert_eq!(b.read_entry(1, 0).unwrap().payload.as_ref(), b"a");
+        assert_eq!(b.read_entry(1, 1).unwrap().payload.as_ref(), b"b");
+    }
+
+    #[test]
+    fn storage_mode_cookie_mismatch_refuses_open() {
+        let dir = tempdir().unwrap();
+        open_sync_mode(dir.path(), "b0", LedgerStorageMode::Files);
+        let (j, e) = sync_batches();
+        match LocalBookie::open_with_mode(
+            dir.path(),
+            "b0",
+            j,
+            e,
+            disk::DEFAULT_LEDGER_FD_CACHE_MAX,
+            LedgerStorageMode::SharedLog,
+        ) {
+            Err(Error::InvalidArgument(_)) => {}
+            Err(err) => panic!("expected InvalidArgument, got {err}"),
+            Ok(_) => panic!("expected storage_mode cookie mismatch"),
+        }
     }
 }

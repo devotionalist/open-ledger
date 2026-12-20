@@ -33,10 +33,11 @@ A single bookie does not know the ensemble. When `E > Qw`, local entry ids have 
 | `types` / `error` / `store` | IDs, errors, `Bookie` + `LedgerStore` traits |
 | `bookie_state` | In-memory ledger map, prepare/apply (shared by memory + local bookie) |
 | `journal` | OLJ1 codec + segmented WAL (group commit, ticket, rotate/GC) |
-| `entries` | `entries.bin` / `index.bin` group flush |
+| `entries` | Ledger-file group flush |
 | `flush_coalesce` | Shared batch coalesce (delay / max / kick) for journal + entries |
 | `durable_io` | Low-level write + `fdatasync` helpers |
-| `ledger_disk` | On-disk ledger dir (`meta.json` / `entries.bin` / `index.bin` / ckpt file) |
+| `ledger_disk` | Per-ledger files (`meta.json` / `entries.bin` / `index.bin` / ckpt file) |
+| `ledger_storage` / `storage_mode` / `rocks_index` / `shared_log` | `files` vs `shared-log` layout |
 | `checkpoint` | Per-ledger apply FIFO + global checkpoint cursor |
 | `local_bookie` | Durable directory `LocalBookie` |
 | `memory_bookie` | Process-local `MemoryBookie` (tests / embed) |

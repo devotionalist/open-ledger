@@ -3,8 +3,9 @@
 //! Bookie has **no topic concept** — only `ledgerId + entryId`.
 //! Topic / subscription / ownership live in open-message Metadata + Broker.
 //!
-//! Hard rule: an entry must be durable on Journal (WAL) and local `entries.bin`
-//! before Append returns success (Receipt / LAC path in the broker). Journal and
+//! Hard rule: an entry must be durable on Journal (WAL) before Append returns
+//! success (Receipt / LAC path in the broker). Ledger bytes live in per-ledger
+//! files or a shared entry log, selected by [`LedgerStorageMode`]. Journal and
 //! entries each use a dedicated flusher thread for group commit. Prefer
 //! [`PipelineWriter`] so one client can fill batches.
 
@@ -21,10 +22,14 @@ mod journal;
 pub mod keys;
 mod ledger_disk;
 mod ledger_meta;
+mod ledger_storage;
 mod local_bookie;
 mod memory_bookie;
 mod orphan_gc;
 mod quorum;
+mod rocks_index;
+mod shared_log;
+mod storage_mode;
 mod store;
 mod striping;
 mod types;
@@ -42,6 +47,7 @@ pub use quorum::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, create_open_ledger_allocated, read_entry_quorum, recover_ledger,
 };
+pub use storage_mode::LedgerStorageMode;
 pub use store::{Bookie, LedgerStore};
 pub use striping::{fragment_for, write_quorum_covered, write_set};
 pub use types::{

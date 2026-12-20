@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use open_ledger::{
-    EntriesBatch, JournalBatch, LedgerStore, LocalBookie, Quorum, DEFAULT_LEDGER_FD_CACHE_MAX,
+    EntriesBatch, JournalBatch, LedgerStorageMode, LedgerStore, LocalBookie, Quorum,
+    DEFAULT_LEDGER_FD_CACHE_MAX,
 };
 use tonic::transport::Server;
 use tracing::{info, warn};
@@ -79,8 +80,14 @@ struct Args {
     entries_batch_max: usize,
 
     /// Max ledgers whose `entries.bin` + `index.bin` FDs stay open (`0` = unbounded).
+    /// Ignored in `shared-log` mode.
     #[arg(long, default_value_t = DEFAULT_LEDGER_FD_CACHE_MAX)]
     ledger_fd_cache_max: usize,
+
+    /// Ledger storage layout: `files` (per-ledger entries/index) or `shared-log`
+    /// (shared EntryLog + RocksDB). Written to `{data_dir}/storage_mode` on first open.
+    #[arg(long, default_value = "files")]
+    ledger_storage: LedgerStorageMode,
 
     /// Optional smoke: create ledger 1 and append one entry then exit.
     #[arg(long, default_value_t = false)]
@@ -156,14 +163,16 @@ async fn async_main() -> open_ledger::Result<()> {
         entries_batch_ms = args.entries_batch_ms,
         entries_batch_max = args.entries_batch_max,
         ledger_fd_cache_max = args.ledger_fd_cache_max,
+        ledger_storage = %args.ledger_storage,
         "journal + entries group-commit batching"
     );
-    let bookie = Arc::new(LocalBookie::open_with_storage(
+    let bookie = Arc::new(LocalBookie::open_with_mode(
         &args.data_dir,
         args.bookie_id.clone(),
         journal_batch,
         entries_batch,
         args.ledger_fd_cache_max,
+        args.ledger_storage,
     )?);
     let metrics = Metrics::new()
         .map_err(|e| open_ledger::Error::InvalidArgument(format!("metrics registry: {e}")))?;

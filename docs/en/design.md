@@ -112,11 +112,16 @@ Directory layout:
 ```text
 {data_dir}/
   bookie_id                         # cookie; must match the process bookie id
+  storage_mode                      # files | shared-log; must match --ledger-storage
   journal/journal-{globalStart}.log # BookKeeper-style segments (legacy journal.log → journal-0.log)
   journal/checkpoint                # u64 little-endian global offset; ledger storage covered [0, checkpoint)
   ledgers/{ledgerId}/meta.json      # master_key, fenced, explicit_lac
+  # files (default):
   ledgers/{ledgerId}/entries.bin    # local entry append log in order; holes allowed
   ledgers/{ledgerId}/index.bin      # OLI1: entryId → entries.bin offset (+ lac)
+  # shared-log:
+  index-rocksdb/                    # RocksDB: e/{ledger}/{entry} → log_id|offset|lac
+  entrylog/{id}.log                 # OLSL shared append log
 ```
 
 Journal record (little-endian):
@@ -166,7 +171,14 @@ Bookie hot path shards in-memory ledger state and keeps a **process-wide capped 
 
 `index.bin` starts with `OLI1`, then fixed 24-byte little-endian records `entryId u64 | offset u64 | lac i64`, where `offset` is the byte offset of the matching OLE2 record in `entries.bin`. Same `entryId` may appear more than once; **last record wins** on load. If the index is missing or corrupt, open scans `entries.bin` and rebuilds it. **LocalBookie** keeps offset (+ lac) in memory after a durable add and reads by seek; it does not retain every payload in RAM. **MemoryBookie** keeps full payloads and does not use the index.
 
-**Deferred — shared EntryLogger:** a BookKeeper-style shared entry log (many ledgers in one append stream) is **out of scope for now**. Per-ledger files remain the layout; the FD LRU caps how many of those files stay open. Watch `openledger_bookie_fd_cache_ledgers` against ledger count. Revisit shared logs only if production metrics show fragmented write bandwidth or thousands of concurrently hot ledgers per bookie. Any redesign must redo disk layout, checkpoint/replay, and GC together — not a hot-path tweak.
+**Ledger storage modes** (`openledgerd --ledger-storage`, default `files`):
+
+| Mode | Entry bytes | Durable index |
+|---|---|---|
+| `files` | Per-ledger `entries.bin` | Per-ledger `index.bin`, loaded into RAM |
+| `shared-log` | Shared `{data_dir}/entrylog/{id}.log` (roll at 256 MiB) | RocksDB `{data_dir}/index-rocksdb` |
+
+The mode is written to `{data_dir}/storage_mode` on first open. Later opens refuse a mismatched flag. Directories that already have ledgers and no cookie stay `files`. Bookie gRPC stays `ledgerId + entryId`; open-message does not change. Journal ack rules are unchanged. In `shared-log`, delete rewrites live records into a new log (compaction) so dropped ledgers do not keep occupying the shared files. Default k8s deploy keeps `files`.
 
 ## 6. Client
 

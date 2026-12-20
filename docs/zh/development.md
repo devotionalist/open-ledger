@@ -22,7 +22,7 @@
 1. `addEntry` / `recoveryAdd` / `fence` 返回 Ok 前，该副本 journal **必须已 fsync**。Group commit 可合并 force，但不能弱化这条。
 2. 同一 `(ledgerId, entryId)`：同 payload 幂等；不同 payload → `Conflict`。
 3. Fence 之后普通 add 失败；`recoveryAdd` 允许。
-4. cookie（`bookie_id`）与 `--bookie-id` 不一致 → 拒绝打开。
+4. cookie（`bookie_id`）与 `--bookie-id` 不一致，或 `storage_mode` 与 `--ledger-storage` 不一致 → 拒绝打开。
 5. MessageID `(ledgerId, entryId)` 不复用。
 6. 错误用现有 `Error` 变体；不要吞掉 `Fenced` / `NotEnoughBookies` / `Conflict`。
 
@@ -46,14 +46,19 @@ cargo test --workspace
 ```text
 {data_dir}/
   bookie_id
+  storage_mode                     # files | shared-log
   journal/journal-{start}.log
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
+  # --ledger-storage=files（默认）：
   ledgers/{ledgerId}/entries.bin   # 顺序追加，热路径禁止整文件重写
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset；LocalBookie seek 读
+  # --ledger-storage=shared-log：
+  index-rocksdb/
+  entrylog/{id}.log
 ```
 
-`entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
+`--ledger-storage` 选择布局（`files` 或 `shared-log`）。之后打开必须与 cookie 一致。`files` 模式下 `entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
 
 ## 5. 本地进程与镜像
 

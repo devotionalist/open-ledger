@@ -34,10 +34,11 @@ AutoRecovery sidecar      Auditor（选主）+ ReplicationWorker（补到本机 
 | `types` / `error` / `store` | ID、错误、`Bookie` + `LedgerStore` trait |
 | `bookie_state` | 内存 ledger 图、prepare/apply（memory / local bookie 共用） |
 | `journal` | OLJ1 编解码 + 分段 WAL（合批 force、ticket、rotate/GC） |
-| `entries` | `entries.bin` / `index.bin` 合批 flush |
+| `entries` | ledger 文件合批 flush |
 | `flush_coalesce` | journal + entries 共用合批（delay / max / kick） |
 | `durable_io` | 底层 write + `fdatasync` 辅助 |
-| `ledger_disk` | 磁盘上的 ledger 目录（meta / entries / index / ckpt 文件） |
+| `ledger_disk` | 每 ledger 文件（meta / entries / index / ckpt） |
+| `ledger_storage` / `storage_mode` / `rocks_index` / `shared_log` | `files` 与 `shared-log` 布局 |
 | `checkpoint` | 每 ledger apply FIFO + 全局 checkpoint 游标 |
 | `local_bookie` | 耐久目录 `LocalBookie` |
 | `memory_bookie` | 进程内 `MemoryBookie`（测试 / 嵌入） |
