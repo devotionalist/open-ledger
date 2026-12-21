@@ -35,6 +35,7 @@ mod striping;
 mod types;
 mod writer;
 
+pub use durable_io::{o_direct_enabled, set_o_direct};
 pub use entries::EntriesBatch;
 pub use error::{Error, Result};
 pub use journal::{JournalBatch, JournalTicket, PendingMutation};

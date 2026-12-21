@@ -88,6 +88,9 @@ spec:
             # PVC is local-path on /dev/vdb1 (not virtiofs); enable linked WRITE+FSYNC.
             - name: OPENLEDGER_IO_URING
               value: "1"
+            # Default off. Set to "1" only on filesystems that accept O_DIRECT.
+            - name: OPENLEDGER_O_DIRECT
+              value: "0"
           ports:
             - name: bookie
               containerPort: 3181

@@ -302,11 +302,12 @@ impl LedgerFdCache {
         let mut g = self.acquire(root, ledger_id)?;
         let fds = g.map.get_mut(&ledger_id).expect("cached ledger fds");
         // Not O_APPEND: seek End before each write (LocalBookie gates per ledger).
-        let offset = fds.entries.seek(SeekFrom::End(0))?;
-        fds.entries.write_all(&encode_entry_record(entry)?)?;
-        fds.index.seek(SeekFrom::End(0))?;
-        fds.index
-            .write_all(&encode_index_record(entry.entry_id, offset, entry.lac))?;
+        let offset =
+            crate::durable_io::append_bytes(&mut fds.entries, &encode_entry_record(entry)?)?;
+        crate::durable_io::append_bytes(
+            &mut fds.index,
+            &encode_index_record(entry.entry_id, offset, entry.lac),
+        )?;
         Ok(AppendPaths {
             entries: fds.entries_path.clone(),
             offset,
@@ -409,12 +410,7 @@ fn open_ledger_fds(root: &Path, ledger_id: LedgerId) -> Result<LedgerFds> {
 }
 
 fn open_rw(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
+    Ok(crate::durable_io::open_rw_data(path, true)?)
 }
 
 fn ledger_id_from_entries_path(entries_path: &Path) -> Result<LedgerId> {
@@ -641,18 +637,14 @@ fn ensure_magic_header(path: &Path, magic: &[u8; 4]) -> Result<()> {
     if path.exists() {
         let len = fs::metadata(path)?.len();
         if len == 0 {
-            let mut f = OpenOptions::new().write(true).open(path)?;
-            f.write_all(magic)?;
+            let f = crate::durable_io::open_rw_data(path, false)?;
+            crate::durable_io::write_all_at(&f, 0, magic)?;
             f.sync_all()?;
         }
         return Ok(());
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(magic)?;
+    let f = crate::durable_io::create_rw_data(path, false)?;
+    crate::durable_io::write_all_at(&f, 0, magic)?;
     f.sync_all()?;
     Ok(())
 }
@@ -698,7 +690,17 @@ fn load_index_file(path: &Path) -> Result<BTreeMap<EntryId, EntrySlot>> {
         return Err(Error::Codec("index.bin magic".into()));
     }
     if (len - 4) % INDEX_REC_LEN as u64 != 0 {
-        return Err(Error::Codec("index.bin torn or corrupt".into()));
+        let raw = fs::read(path)?;
+        let body = raw.len().saturating_sub(4);
+        let nrec = body / INDEX_REC_LEN;
+        let used = 4 + nrec * INDEX_REC_LEN;
+        if used >= raw.len() || !crate::durable_io::is_align_pad(&raw[used..]) {
+            return Err(Error::Codec("index.bin torn or corrupt".into()));
+        }
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(used as u64)?;
+        f.sync_all()?;
+        return load_index_file(path);
     }
     let mut f = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 4];
@@ -717,6 +719,28 @@ fn load_index_file(path: &Path) -> Result<BTreeMap<EntryId, EntrySlot>> {
         out.insert(entry_id, EntrySlot::with_offset(lac, offset));
     }
     Ok(out)
+}
+
+/// Whether bytes from `offset` to `len` are only aligned-write crash padding.
+fn remain_is_align_pad(f: &mut File, offset: u64, len: u64) -> Result<bool> {
+    if offset >= len {
+        return Ok(false);
+    }
+    let mut first = [0u8; 1];
+    f.read_exact(&mut first)?;
+    if first[0] != crate::durable_io::ALIGN_PAD_BYTE {
+        f.seek(SeekFrom::Start(offset))?;
+        return Ok(false);
+    }
+    let remain = (len - offset) as usize;
+    let mut tail = vec![0u8; remain];
+    tail[0] = first[0];
+    if remain > 1 {
+        f.read_exact(&mut tail[1..])?;
+    }
+    let pad = crate::durable_io::is_align_pad(&tail);
+    f.seek(SeekFrom::Start(offset))?;
+    Ok(pad)
 }
 
 /// Scan `entries.bin` and truncate a torn OLE2 tail if present.
@@ -801,6 +825,12 @@ fn walk_entries_file(
     let mut offset = 4u64;
     let mut hdr = [0u8; 20];
     while offset < len {
+        if remain_is_align_pad(&mut f, offset, len)? {
+            return Ok(EntriesScan {
+                good_len: offset,
+                torn_tail: true,
+            });
+        }
         if len - offset < 20 {
             return match torn {
                 TornTail::Truncate => Ok(EntriesScan {

@@ -8,6 +8,7 @@ readme = "../../README.md"
 
 [dependencies]
 bytes = { workspace = true }
+libc = { workspace = true }
 rocksdb = "0.25.0"
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,7 +85,7 @@ impl SharedEntryLog {
         payload: &[u8],
     ) -> Result<SharedAppend> {
         let mut g = self.inner.lock().expect("shared log");
-        let len = g.active.seek(SeekFrom::End(0))?;
+        let len = g.active.metadata()?.len();
         if len >= MAX_LOG_BYTES {
             let next = g.active_id + 1;
             create_log(&g.dir, next)?;
@@ -93,9 +93,8 @@ impl SharedEntryLog {
             g.active_path = log_path(&g.dir, next);
             g.active = open_rw(&g.active_path)?;
         }
-        let offset = g.active.seek(SeekFrom::End(0))?;
-        g.active
-            .write_all(&encode_record(ledger_id, entry_id, lac, payload)?)?;
+        let rec = encode_record(ledger_id, entry_id, lac, payload)?;
+        let offset = crate::durable_io::append_bytes(&mut g.active, &rec)?;
         Ok(SharedAppend {
             log_id: g.active_id,
             offset,
@@ -197,13 +196,8 @@ impl SharedEntryLog {
         for (ledger_id, entry_id, loc) in rows {
             let f = self.reader_clone_in(&g.dir, loc.log_id)?;
             let entry = read_record(&f, loc.offset)?;
-            let offset = out.seek(SeekFrom::End(0))?;
-            out.write_all(&encode_record(
-                ledger_id,
-                entry_id,
-                entry.lac,
-                &entry.payload,
-            )?)?;
+            let rec = encode_record(ledger_id, entry_id, entry.lac, &entry.payload)?;
+            let offset = crate::durable_io::append_bytes(&mut out, &rec)?;
             rewritten.push((
                 ledger_id,
                 entry_id,
@@ -261,23 +255,14 @@ fn log_path(dir: &Path, id: u64) -> PathBuf {
 
 fn create_log(dir: &Path, id: u64) -> Result<()> {
     let path = log_path(dir, id);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)?;
-    f.write_all(MAGIC)?;
+    let f = crate::durable_io::create_rw_data(&path, false)?;
+    crate::durable_io::write_all_at(&f, 0, MAGIC)?;
     f.sync_all()?;
     Ok(())
 }
 
 fn open_rw(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
+    Ok(crate::durable_io::open_rw_data(path, true)?)
 }
 
 fn encode_record(
@@ -309,6 +294,27 @@ fn read_record(f: &File, offset: u64) -> Result<Entry> {
     Ok(Entry::new(ledger_id, entry_id, lac, Bytes::from(payload)))
 }
 
+fn remain_is_align_pad(f: &mut File, offset: u64, len: u64) -> Result<bool> {
+    if offset >= len {
+        return Ok(false);
+    }
+    let mut first = [0u8; 1];
+    f.read_exact(&mut first)?;
+    if first[0] != crate::durable_io::ALIGN_PAD_BYTE {
+        f.seek(SeekFrom::Start(offset))?;
+        return Ok(false);
+    }
+    let remain = (len - offset) as usize;
+    let mut tail = vec![0u8; remain];
+    tail[0] = first[0];
+    if remain > 1 {
+        f.read_exact(&mut tail[1..])?;
+    }
+    let pad = crate::durable_io::is_align_pad(&tail);
+    f.seek(SeekFrom::Start(offset))?;
+    Ok(pad)
+}
+
 fn truncate_torn(path: &Path) -> Result<()> {
     let len = fs::metadata(path)?.len();
     if len == 0 {
@@ -329,6 +335,9 @@ fn truncate_torn(path: &Path) -> Result<()> {
     let mut good = 4u64;
     let mut hdr = [0u8; HDR_LEN];
     while offset < len {
+        if remain_is_align_pad(&mut f, offset, len)? {
+            break;
+        }
         if len - offset < HDR_LEN as u64 {
             break;
         }

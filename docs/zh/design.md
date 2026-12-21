@@ -163,7 +163,7 @@ Ack 在 journal force 覆盖本条后即可返回；journal 是 WAL。entries/in
 
 Journal 与 `entries.bin`（+ `index.bin`）各自做 **group commit**，参数**独立**，且各有 **独立 flusher 线程**。Journal 调用方先 **submit** 再等 [`JournalTicket`](../../crates/open-ledger/src/journal.rs)；gRPC 写池在 submit 与 wait 之间释放线程，便于其他 prepare 填满合批。add 路径只把 entries 标脏，等 journal force 后返回。Journal flusher **把合批拼成一次 write** 再耐久同步（`fdatasync`；Linux 上可用 **io_uring** 链接 `WRITE`+`FSYNC(DATASYNC)`）。每个 flusher 线程持有自己的 ring。Entries force 对 `files` 脏 pair 或 `shared-log` 脏路径同样合批 `fdatasync`（clone FD，同步期间不持缓存锁）。读路径用定位 I/O（`pread`，Linux 可用时走 io_uring Read），同一 FD 上的并发读不再因 seek 串行。两者在有工作后攒到 `max_delay`（默认 **5ms**）或 `max_records`（默认 **64**），若约 1ms 无新到达则提前 flush。`max_delay=0` 则 flusher 就绪即 force（串行延迟最低）。Ack 只等覆盖本条的 **journal** force——这条不能放宽。配置：`JournalBatch` / `EntriesBatch` 与 `openledgerd --journal-batch-ms|max` / `--entries-batch-ms|max`。traffic `--writers=N` 加大 `--journal-batch-max` 可提高 `writes_ok / journal_force`。
 
-**O_DIRECT** 暂未开启：OLJ1/OLE2 变长，直写需要扇区对齐 bounce buffer 与 replay 填充规则；等 io_uring 提交路径在 k8s 压测稳定后再做。
+**O_DIRECT** 默认关闭。用 `openledgerd --o-direct` 或 `OPENLEDGER_O_DIRECT=1` 打开。打开后 journal、`entries.bin` / `index.bin` 与 shared-log 数据 FD 在 Linux 上走 `O_DIRECT`（macOS 为 `F_NOCACHE`）。OLJ1 / OLE2 / OLSL 变长记录经 4 KiB 对齐 bounce 写入，每次写完把文件截到逻辑长度。回放会截掉 aligned write 与 truncate 之间崩溃留下的 `0xFF` 填充。耐久仍等 `fdatasync`。拒绝 `O_DIRECT` 的文件系统（部分 virtiofs）应保持关闭。
 
 吞吐优先用 **`PipelineWriter`**（或异步多 in-flight）：`submit` 把 write-set 追加投到**共享线程池**后立即返回，`confirm` 再等 Qa。`append_entry` / recoveryAdd 对 Qa **竞速结束**（够 ack 即结论）；ensemble `createLedger`、recovery fence（每个 fragment 达到 write-quorum coverage 即可提前结束）、`readLastConfirmed`、probe 均对 bookie **并行** 联系。单线程 `LedgerWriter` 语义正确，合批只发生在每个 force 窗口内。
 

@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -193,6 +193,14 @@ pub(crate) fn scan(buf: &[u8]) -> Result<Scanned> {
     let mut i = 0usize;
     let mut records = Vec::new();
     while i < buf.len() {
+        // Crash after an aligned O_DIRECT write can leave a `0xFF` pad past the last frame.
+        if crate::durable_io::is_align_pad(&buf[i..]) {
+            return Ok(Scanned {
+                records,
+                good_len: i as u64,
+                torn_tail: true,
+            });
+        }
         if buf.len() - i < 8 {
             return Ok(Scanned {
                 records,
@@ -376,6 +384,21 @@ mod tests {
         for ((_, got), want) in scanned.records.iter().zip(records.iter()) {
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn scan_treats_align_pad_as_torn_tail() {
+        let rec = Rec::Create {
+            ledger_id: 7,
+            master_key: b"k".to_vec(),
+        };
+        let mut buf = encode(&rec).unwrap();
+        let good = buf.len();
+        buf.extend_from_slice(&[0xFF; 32]);
+        let scanned = scan(&buf).unwrap();
+        assert!(scanned.torn_tail);
+        assert_eq!(scanned.good_len, good as u64);
+        assert_eq!(scanned.records.len(), 1);
     }
 
     #[test]
@@ -625,7 +648,9 @@ pub(crate) fn scan_journal_dir(dir: &Path) -> Result<(Vec<(u64, Rec)>, u64)> {
         let mut buf = fs::read(path)?;
         let scanned = scan(&buf)?;
         if scanned.torn_tail {
-            if i != last_i {
+            let tail = &buf[scanned.good_len as usize..];
+            let pad_only = crate::durable_io::is_align_pad(tail);
+            if i != last_i && !pad_only {
                 return Err(Error::Codec(format!(
                     "torn journal tail in sealed segment {}",
                     path.display()
@@ -685,12 +710,7 @@ impl GroupJournal {
     ) -> Result<Self> {
         let batch = batch.validated()?;
         let path = segment_path(dir, active_start);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = crate::durable_io::open_rw_data(&path, true)?;
 
         let inner = Arc::new(JournalShared {
             dir: dir.to_path_buf(),
@@ -859,11 +879,7 @@ impl JournalShared {
             }
         }
         let path = segment_path(dir, new_start);
-        let new_file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let new_file = crate::durable_io::create_rw_data(&path, true)?;
         *file = new_file;
         force.active_start = new_start;
         let _ = File::open(dir).and_then(|d| d.sync_all());
@@ -947,8 +963,8 @@ impl JournalShared {
                     if pending >= self.batch.max_segment_bytes {
                         // Write without an extra sync: rotate_locked sync_all's the sealed FD.
                         if !chunk.is_empty() {
-                            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-                            f.write_all(&chunk).map_err(|e| e.to_string())?;
+                            crate::durable_io::append_bytes(&mut f, &chunk)
+                                .map_err(|e| e.to_string())?;
                             chunk.clear();
                         }
                         Self::rotate_locked(&mut f, &mut st, &self.dir)
