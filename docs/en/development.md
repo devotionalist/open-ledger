@@ -37,6 +37,7 @@ cargo test --workspace
 - `OpenOptions::create(true)` must set `.truncate(false)` explicitly (or document intentional truncate).
 - Prefer `match` on error variants over `unwrap_err()` that depends on `Debug`.
 - Do not `git init` / commit / push unless the user asks.
+- Bookie `/metrics` exports unlabeled `openledger_tokio_*` runtime samples. `OPENLEDGER_TOKIO_CONSOLE=1` serves tokio-console on `OPENLEDGER_TOKIO_CONSOLE_ADDR` (default `127.0.0.1:6670`). A non-empty `OTEL_EXPORTER_OTLP_ENDPOINT` exports OTLP spans. Both faces default off.
 
 ## 4. Disk layout
 
@@ -57,7 +58,7 @@ cargo test --workspace
   entrylog/{id}.log
 ```
 
-`--ledger-storage` selects the layout (default `shared-log`, or `files`). When the flag is omitted, open follows the cookie / legacy-files / shared-log rule above. The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Force clones cached FDs and drops shard locks before `fdatasync`; reads use positioned I/O. `shared-log` force batches dirty logs the same way and reuses write FDs. Open streams each `entries.bin` for a torn tail instead of reading the whole file.
+`--ledger-storage` selects the layout (default `shared-log`, or `files`). When the flag is omitted, open follows the cookie / legacy-files / shared-log rule above. The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Force clones cached FDs and drops shard locks before `fdatasync`; reads use positioned I/O. `shared-log` force batches dirty logs the same way and reuses write FDs. Open streams each `entries.bin` for a torn tail instead of reading the whole file. `--o-direct` / `OPENLEDGER_O_DIRECT=1` enables aligned direct I/O on journal and ledger data files (default off).
 
 ## 5. Local process and images
 

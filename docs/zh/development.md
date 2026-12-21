@@ -38,6 +38,7 @@ cargo test --workspace
 - `OpenOptions::create(true)` 必须显式 `.truncate(false)`（或真要截断时写明）。
 - 不要为「看起来更干净」引入 `unwrap_err()` 依赖 `Debug`；用 `match` 对错误变体。
 - 不擅自 `git init` / commit / push；用户明确要求再提交。
+- Bookie `/metrics` 导出无 label 的 `openledger_tokio_*` 运行时采样。`OPENLEDGER_TOKIO_CONSOLE=1` 在 `OPENLEDGER_TOKIO_CONSOLE_ADDR`（默认 `127.0.0.1:6670`）提供 tokio-console。`OTEL_EXPORTER_OTLP_ENDPOINT` 非空时导出 OTLP span。两者默认关闭。
 
 ## 4. 磁盘布局
 
@@ -58,7 +59,7 @@ cargo test --workspace
   entrylog/{id}.log
 ```
 
-`--ledger-storage` 选择布局（默认 `shared-log`，也可 `files`）。省略该 flag 时，按上面的 cookie / 旧 files / shared-log 规则打开。之后打开必须与 cookie 一致。`files` 模式下 `entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。force 先 clone 缓存 FD 再释放分片锁后 `fdatasync`；读路径用定位 I/O。`shared-log` force 同样合批脏 log，并复用写 FD。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
+`--ledger-storage` 选择布局（默认 `shared-log`，也可 `files`）。省略该 flag 时，按上面的 cookie / 旧 files / shared-log 规则打开。之后打开必须与 cookie 一致。`files` 模式下 `entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。force 先 clone 缓存 FD 再释放分片锁后 `fdatasync`；读路径用定位 I/O。`shared-log` force 同样合批脏 log，并复用写 FD。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。`--o-direct` / `OPENLEDGER_O_DIRECT=1` 对 journal 与 ledger 数据文件打开对齐直写（默认关）。
 
 ## 5. 本地进程与镜像
 

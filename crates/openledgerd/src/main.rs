@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use open_ledger::{
-    infer_unspecified_mode, EntriesBatch, JournalBatch, LedgerStorageMode, LedgerStore,
-    LocalBookie, Quorum, DEFAULT_LEDGER_FD_CACHE_MAX,
+    infer_unspecified_mode, o_direct_enabled, set_o_direct, EntriesBatch, JournalBatch,
+    LedgerStorageMode, LedgerStore, LocalBookie, Quorum, DEFAULT_LEDGER_FD_CACHE_MAX,
 };
 use tonic::transport::Server;
 use tracing::{info, warn};
@@ -27,6 +27,7 @@ mod grpc;
 mod http;
 mod logging;
 mod metrics;
+mod telemetry;
 mod work_pool;
 
 use grpc::pb::bookie_server::BookieServer;
@@ -84,6 +85,11 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_LEDGER_FD_CACHE_MAX)]
     ledger_fd_cache_max: usize,
 
+    /// Open journal / entries / shared-log data FDs with O_DIRECT (Linux) or F_NOCACHE (macOS).
+    /// Also enabled by `OPENLEDGER_O_DIRECT=1`. Default off.
+    #[arg(long, default_value_t = false)]
+    o_direct: bool,
+
     /// Ledger storage layout: `shared-log` (shared EntryLog + RocksDB) or `files`
     /// (per-ledger entries/index). When omitted, keep an existing cookie, keep
     /// cookie-less dirs that already have ledgers on `files`, otherwise
@@ -131,8 +137,13 @@ fn main() -> open_ledger::Result<()> {
 
 async fn async_main() -> open_ledger::Result<()> {
     logging::init();
+    let runtime = telemetry::RuntimeSample::new();
+    telemetry::spawn_runtime_sampler(Arc::clone(&runtime));
 
     let args = Args::parse();
+    if args.o_direct {
+        set_o_direct(true);
+    }
     if args.ready {
         let id = std::fs::read_to_string(args.data_dir.join("bookie_id"))?;
         if id.trim().is_empty() {
@@ -171,6 +182,7 @@ async fn async_main() -> open_ledger::Result<()> {
         entries_batch_max = args.entries_batch_max,
         ledger_fd_cache_max = args.ledger_fd_cache_max,
         ledger_storage = %ledger_storage,
+        o_direct = o_direct_enabled(),
         "journal + entries group-commit batching"
     );
     let bookie = Arc::new(LocalBookie::open_with_mode(
@@ -181,9 +193,10 @@ async fn async_main() -> open_ledger::Result<()> {
         args.ledger_fd_cache_max,
         ledger_storage,
     )?);
-    let metrics = Metrics::new()
+    let metrics = Metrics::new(Arc::clone(&runtime))
         .map_err(|e| open_ledger::Error::InvalidArgument(format!("metrics registry: {e}")))?;
     metrics.refresh_gauges(&bookie.admin_snapshot(0));
+    metrics.apply_runtime();
 
     if args.smoke {
         let ens = vec![args.bookie_id.clone()];

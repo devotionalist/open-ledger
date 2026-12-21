@@ -1,0 +1,4 @@
+# Tokio console and some runtime instrumentation require this cfg.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+rustdocflags = ["--cfg", "tokio_unstable"]

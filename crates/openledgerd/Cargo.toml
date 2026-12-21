@@ -25,6 +25,12 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+console-subscriber = "0.5"
+tokio-metrics = "0.5"
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = "0.33"
 libc = { workspace = true }
 
 [build-dependencies]

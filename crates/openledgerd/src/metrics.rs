@@ -1,12 +1,16 @@
 //! Prometheus metrics for bookie RPCs and process gauges.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use open_ledger::AdminSnapshot;
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    Counter, Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
+    Registry, TextEncoder,
 };
+
+use crate::telemetry::RuntimeSample;
 
 /// Process-wide bookie metrics.
 #[derive(Clone)]
@@ -30,11 +34,21 @@ pub struct Metrics {
     disk_free: IntGauge,
     disk_total: IntGauge,
     rss_bytes: IntGauge,
+    tokio_workers: IntGauge,
+    tokio_live_tasks: IntGauge,
+    tokio_global_queue: IntGauge,
+    tokio_busy_seconds: Counter,
+    tokio_park: IntCounter,
+    last_tokio_busy_us: Arc<AtomicU64>,
+    last_tokio_park: Arc<AtomicU64>,
+    runtime: Arc<RuntimeSample>,
 }
 
 impl Metrics {
     /// Register default collectors.
-    pub fn new() -> prometheus::Result<Arc<Self>> {
+    ///
+    /// `runtime` is sampled onto scrape by [`Self::apply_runtime`].
+    pub fn new(runtime: Arc<RuntimeSample>) -> prometheus::Result<Arc<Self>> {
         let registry = Registry::new();
         let rpc_total = IntCounterVec::new(
             Opts::new("openledger_bookie_rpc_total", "Bookie gRPC calls completed"),
@@ -120,6 +134,21 @@ impl Metrics {
             "openledger_bookie_rss_bytes",
             "Bookie process resident set size in bytes",
         )?;
+        let tokio_workers =
+            IntGauge::new("openledger_tokio_workers", "Tokio runtime worker threads")?;
+        let tokio_live_tasks = IntGauge::new(
+            "openledger_tokio_live_tasks",
+            "Live tasks on the Bookie Tokio runtime",
+        )?;
+        let tokio_global_queue = IntGauge::new(
+            "openledger_tokio_global_queue_depth",
+            "Tokio runtime global injection-queue depth",
+        )?;
+        let tokio_busy_seconds = Counter::new(
+            "openledger_tokio_busy_seconds_total",
+            "Accumulated Tokio worker busy time in seconds",
+        )?;
+        let tokio_park = IntCounter::new("openledger_tokio_park_total", "Tokio worker park count")?;
 
         for c in [
             Box::new(rpc_total.clone()) as Box<dyn prometheus::core::Collector>,
@@ -140,6 +169,11 @@ impl Metrics {
             Box::new(disk_free.clone()),
             Box::new(disk_total.clone()),
             Box::new(rss_bytes.clone()),
+            Box::new(tokio_workers.clone()),
+            Box::new(tokio_live_tasks.clone()),
+            Box::new(tokio_global_queue.clone()),
+            Box::new(tokio_busy_seconds.clone()),
+            Box::new(tokio_park.clone()),
         ] {
             registry.register(c)?;
         }
@@ -164,6 +198,14 @@ impl Metrics {
             disk_free,
             disk_total,
             rss_bytes,
+            tokio_workers,
+            tokio_live_tasks,
+            tokio_global_queue,
+            tokio_busy_seconds,
+            tokio_park,
+            last_tokio_busy_us: Arc::new(AtomicU64::new(0)),
+            last_tokio_park: Arc::new(AtomicU64::new(0)),
+            runtime,
         }))
     }
 
@@ -218,6 +260,33 @@ impl Metrics {
         self.checkpoint_disk.set(snap.checkpoint_disk as i64);
         self.checkpoint_writes.set(snap.checkpoint_writes as i64);
         self.rss_bytes.set(rss_bytes());
+        self.apply_runtime();
+    }
+
+    /// Copy the latest Tokio runtime sample onto scrape gauges/counters.
+    ///
+    /// Steps:
+    /// 1. Set worker / live-task / queue gauges from the sampler.
+    /// 2. Advance busy-seconds and park counters by the delta since the last scrape.
+    pub fn apply_runtime(&self) {
+        let sample = &self.runtime;
+        self.tokio_workers
+            .set(sample.workers.load(Ordering::Relaxed));
+        self.tokio_live_tasks
+            .set(sample.live_tasks.load(Ordering::Relaxed));
+        self.tokio_global_queue
+            .set(sample.global_queue_depth.load(Ordering::Relaxed));
+        let busy_us = sample.busy_us_total.load(Ordering::Relaxed);
+        let prev_busy = self.last_tokio_busy_us.swap(busy_us, Ordering::Relaxed);
+        if busy_us > prev_busy {
+            self.tokio_busy_seconds
+                .inc_by((busy_us - prev_busy) as f64 / 1_000_000.0);
+        }
+        let park = sample.park_total.load(Ordering::Relaxed);
+        let prev_park = self.last_tokio_park.swap(park, Ordering::Relaxed);
+        if park > prev_park {
+            self.tokio_park.inc_by(park - prev_park);
+        }
     }
 
     /// Refresh data-volume free/total gauges. `None` leaves the previous value.
@@ -255,4 +324,28 @@ fn rss_bytes() -> i64 {
         return kb.saturating_mul(1024);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::RuntimeSample;
+
+    #[test]
+    fn encode_lists_tokio_runtime_series() {
+        let metrics = Metrics::new(RuntimeSample::new()).expect("metrics");
+        metrics.apply_runtime();
+        let text = metrics.encode().expect("encode");
+        assert!(text.contains("openledger_tokio_workers"), "{text}");
+        assert!(text.contains("openledger_tokio_live_tasks"), "{text}");
+        assert!(
+            text.contains("openledger_tokio_global_queue_depth"),
+            "{text}"
+        );
+        assert!(
+            text.contains("openledger_tokio_busy_seconds_total"),
+            "{text}"
+        );
+        assert!(text.contains("openledger_tokio_park_total"), "{text}");
+    }
 }
