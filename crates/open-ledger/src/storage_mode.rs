@@ -1,7 +1,9 @@
 //! On-disk ledger storage layout selected at bookie open.
 //!
 //! The choice is written to `{data_dir}/storage_mode` and must match on later
-//! opens. Existing directories without the cookie are treated as [`Self::Files`].
+//! opens. New directories default to [`LedgerStorageMode::SharedLog`].
+//! Directories that already have ledgers and no cookie stay
+//! [`LedgerStorageMode::Files`].
 
 use std::fs;
 use std::path::Path;
@@ -13,9 +15,9 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LedgerStorageMode {
     /// Per-ledger `entries.bin` + `index.bin`; index loaded into RAM.
-    #[default]
     Files,
-    /// Shared entry logs + RocksDB index.
+    /// Shared entry logs + RocksDB index. Default for new data directories.
+    #[default]
     SharedLog,
 }
 
@@ -59,6 +61,33 @@ pub(crate) fn read_mode_cookie(root: &Path) -> Result<Option<LedgerStorageMode>>
     Ok(Some(raw.parse()?))
 }
 
+/// True when `{root}/ledgers` already contains at least one ledger directory.
+fn has_ledger_dirs(root: &Path) -> Result<bool> {
+    let ledgers = root.join("ledgers");
+    if !ledgers.exists() {
+        return Ok(false);
+    }
+    Ok(fs::read_dir(&ledgers)?
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)))
+}
+
+/// Choose the layout used to open `root` when the process did not pass a flag.
+///
+/// Steps:
+/// 1. Honor `{root}/storage_mode` when present.
+/// 2. Cookie-less directories that already have ledgers stay [`LedgerStorageMode::Files`].
+/// 3. Empty / new directories use [`LedgerStorageMode::default`] (`shared-log`).
+pub fn infer_unspecified_mode(root: &Path) -> Result<LedgerStorageMode> {
+    if let Some(existing) = read_mode_cookie(root)? {
+        return Ok(existing);
+    }
+    if has_ledger_dirs(root)? {
+        return Ok(LedgerStorageMode::Files);
+    }
+    Ok(LedgerStorageMode::default())
+}
+
 /// Persist the storage-mode cookie.
 pub(crate) fn write_mode_cookie(root: &Path, mode: LedgerStorageMode) -> Result<()> {
     fs::write(root.join("storage_mode"), mode.as_str())?;
@@ -66,6 +95,12 @@ pub(crate) fn write_mode_cookie(root: &Path, mode: LedgerStorageMode) -> Result<
 }
 
 /// Resolve the mode for `root`: honor an existing cookie; otherwise persist `requested`.
+///
+/// Steps:
+/// 1. If `{root}/storage_mode` exists, require it to match `requested`.
+/// 2. If the cookie is missing and `ledgers/` already has ledger dirs, keep
+///    [`LedgerStorageMode::Files`] (legacy layout) and refuse a `shared-log` request.
+/// 3. Otherwise persist `requested` (new directories default to shared-log).
 ///
 /// A directory that already has ledgers and no cookie is `files`.
 pub(crate) fn resolve_mode(root: &Path, requested: LedgerStorageMode) -> Result<LedgerStorageMode> {
@@ -75,11 +110,7 @@ pub(crate) fn resolve_mode(root: &Path, requested: LedgerStorageMode) -> Result<
         ))),
         Some(existing) => Ok(existing),
         None => {
-            let ledgers = root.join("ledgers");
-            let has_ledgers = ledgers.exists()
-                && fs::read_dir(&ledgers)?
-                    .filter_map(|e| e.ok())
-                    .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false));
+            let has_ledgers = has_ledger_dirs(root)?;
             let mode = if has_ledgers {
                 if requested != LedgerStorageMode::Files {
                     return Err(Error::InvalidArgument(format!(
@@ -112,6 +143,26 @@ mod tests {
             LedgerStorageMode::SharedLog
         );
         assert!("rocksdb-index".parse::<LedgerStorageMode>().is_err());
+        assert_eq!(LedgerStorageMode::default(), LedgerStorageMode::SharedLog);
+    }
+
+    #[test]
+    fn infer_unspecified_mode_defaults_new_dirs_to_shared_log() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            infer_unspecified_mode(dir.path()).unwrap(),
+            LedgerStorageMode::SharedLog
+        );
+        std::fs::create_dir_all(dir.path().join("ledgers").join("1")).unwrap();
+        assert_eq!(
+            infer_unspecified_mode(dir.path()).unwrap(),
+            LedgerStorageMode::Files
+        );
+        write_mode_cookie(dir.path(), LedgerStorageMode::SharedLog).unwrap();
+        assert_eq!(
+            infer_unspecified_mode(dir.path()).unwrap(),
+            LedgerStorageMode::SharedLog
+        );
     }
 
     #[test]

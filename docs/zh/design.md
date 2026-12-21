@@ -118,10 +118,10 @@ deleteLedger(ledgerId)
   journal/journal-{globalStart}.log # BookKeeper 风格分段（旧 journal.log → journal-0.log）
   journal/checkpoint                # u64 小端全局偏移；ledger storage 已覆盖 [0, checkpoint)
   ledgers/{ledgerId}/meta.json      # master_key, fenced, explicit_lac
-  # files（默认）：
+  # files：
   ledgers/{ledgerId}/entries.bin    # 本机 entry 顺序追加日志，允许空洞
   ledgers/{ledgerId}/index.bin      # OLI1：entryId → entries.bin offset（+ lac）
-  # shared-log：
+  # shared-log（默认）：
   index-rocksdb/                    # RocksDB：e/{ledger}/{entry} → log_id|offset|lac
   entrylog/{id}.log                 # OLSL 共享追加日志
 ```
@@ -173,14 +173,14 @@ Bookie 热路径对内存 ledger 状态按 ledger **分片**，并用**进程级
 
 `index.bin` 以 `OLI1` 开头，后面是定长 24 字节小端记录 `entryId u64 | offset u64 | lac i64`，`offset` 为对应 OLE2 记录在 `entries.bin` 中的字节偏移。同一 `entryId` 可出现多次，加载时 **后写覆盖**。索引缺失或损坏时，打开会扫描 `entries.bin` 并重建。**LocalBookie** 在耐久追加后只保留 offset（+ lac），读路径 seek，不在 RAM 中保留全部 payload；**MemoryBookie** 始终保留 payload，不使用索引。
 
-**Ledger 存储模式**（`openledgerd --ledger-storage`，默认 `files`）：
+**Ledger 存储模式**（`openledgerd --ledger-storage`，默认 `shared-log`）：
 
 | 模式 | Entry 字节 | 耐久索引 |
 |---|---|---|
 | `files` | 每 ledger 一份 `entries.bin` | 每 ledger 一份 `index.bin`，加载进 RAM |
 | `shared-log` | 共享 `{data_dir}/entrylog/{id}.log`（256 MiB 滚动） | RocksDB `{data_dir}/index-rocksdb` |
 
-首次打开写入 `{data_dir}/storage_mode`。之后打开若 flag 不一致则拒绝。已有 ledger 且没有 cookie 的目录保持 `files`。Bookie gRPC 仍是 `ledgerId + entryId`，open-message 不用改。Journal ack 规则不变。`shared-log` 下 delete 会把仍存活的记录重写进新 log（compaction），避免已删 ledger 继续占共享文件。K8s 默认仍用 `files`。
+首次打开写入 `{data_dir}/storage_mode`。之后打开若 flag 不一致则拒绝。省略 `--ledger-storage` 时：已有 cookie 则沿用 cookie；没有 cookie 但已有 ledger 的目录保持 `files`；空目录 / 新目录用 `shared-log`。对没有 cookie 的 files 目录显式 `--ledger-storage=shared-log` 会拒绝。Bookie gRPC 仍是 `ledgerId + entryId`，open-message 不用改。Journal ack 规则不变。`shared-log` 下 delete 会把仍存活的记录重写进新 log（compaction），避免已删 ledger 继续占共享文件。K8s 默认用 `shared-log`。已有 `files` cookie 的盘不能原地改成共享模式。
 
 ## 6. Client
 

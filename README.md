@@ -41,7 +41,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
 ```text
 {data_dir}/
   bookie_id
-  storage_mode                     # files (default) | shared-log
+  storage_mode                     # shared-log (default) | files
   journal/journal-{start}.log   # segmented WAL (BK-style)
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
@@ -53,7 +53,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --smoke
   entrylog/{id}.log
 ```
 
-Select with `openledgerd --ledger-storage=files|shared-log`.
+Select with `openledgerd --ledger-storage=shared-log|files`. New directories default to `shared-log`. When the flag is omitted, an existing cookie is kept; cookie-less directories that already have ledgers stay `files`.
 
 ## Documentation
 

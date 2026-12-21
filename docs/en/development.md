@@ -21,7 +21,7 @@ Payloads use `bytes::Bytes`. In-process client tests against `LocalBookie` must 
 1. Before `addEntry` / `recoveryAdd` / `fence` returns Ok, that replica’s journal **must be fsynced**. Entries/index may force asynchronously after ack; disk checkpoint / journal GC must not pass a record until its entries are durable. Group commit may coalesce forces; it must not weaken the journal rule.
 2. Same `(ledgerId, entryId)`: same payload → idempotent; different payload → `Conflict`.
 3. After fence, ordinary add fails; `recoveryAdd` is still allowed.
-4. Cookie (`bookie_id`) mismatch with `--bookie-id`, or `storage_mode` mismatch with `--ledger-storage` → refuse to open.
+4. Cookie (`bookie_id`) mismatch with `--bookie-id`, or `storage_mode` mismatch with the requested / inferred layout → refuse to open. When `--ledger-storage` is omitted, keep an existing cookie, keep cookie-less directories that already have ledgers on `files`, otherwise use `shared-log`.
 5. MessageID `(ledgerId, entryId)` is never reused.
 6. Use existing `Error` variants; never swallow `Fenced` / `NotEnoughBookies` / `Conflict`.
 
@@ -49,15 +49,15 @@ cargo test --workspace
   journal/journal-{start}.log
   journal/checkpoint
   ledgers/{ledgerId}/meta.json
-  # --ledger-storage=files (default):
+  # --ledger-storage=files:
   ledgers/{ledgerId}/entries.bin   # sequential append; never rewrite whole file on hot path
   ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset; LocalBookie seek reads
-  # --ledger-storage=shared-log:
+  # --ledger-storage=shared-log (default):
   index-rocksdb/
   entrylog/{id}.log
 ```
 
-`--ledger-storage` selects the layout (`files` or `shared-log`). The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Open streams each `entries.bin` for a torn tail instead of reading the whole file.
+`--ledger-storage` selects the layout (default `shared-log`, or `files`). When the flag is omitted, open follows the cookie / legacy-files / shared-log rule above. The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Open streams each `entries.bin` for a torn tail instead of reading the whole file.
 
 ## 5. Local process and images
 

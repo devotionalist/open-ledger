@@ -72,8 +72,10 @@ spec:
             - --entries-batch-max=64
             # Cap open entries.bin+index.bin FD pairs (LRU). 0 = unbounded.
             - --ledger-fd-cache-max=1024
-            # Ledger layout: files (default) or shared-log (RocksDB index + shared EntryLog).
-            - --ledger-storage=files
+            # Ledger layout default is shared-log (RocksDB index + shared EntryLog).
+            # Pass --ledger-storage=files for the per-ledger entries/index layout.
+            # Cookie on disk must match.
+            - --ledger-storage=shared-log
           env:
             - name: POD_NAME
               valueFrom:

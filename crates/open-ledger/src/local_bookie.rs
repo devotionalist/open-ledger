@@ -131,8 +131,17 @@ impl LocalBookie {
 
     /// Open with batching plus a cap on cached ledger FD pairs (`0` = unbounded).
     ///
-    /// Honors `{data_dir}/storage_mode` when present; otherwise uses
-    /// [`LedgerStorageMode::Files`].
+    /// Purpose: create or reopen a durable bookie directory.
+    ///
+    /// Steps:
+    /// 1. Read `{data_dir}/storage_mode` when present.
+    /// 2. If the cookie is missing, keep cookie-less directories that already
+    ///    contain ledgers on `files`; otherwise use
+    ///    [`LedgerStorageMode::default`] (`shared-log`).
+    /// 3. Open journal, ledger storage, and in-memory state.
+    ///
+    /// Failure: cookie / bookie-id mismatch, or a files-layout dir opened as
+    /// shared-log, returns [`Error::InvalidArgument`].
     pub fn open_with_storage(
         root: impl AsRef<Path>,
         bookie_id: impl Into<BookieId>,
@@ -141,8 +150,7 @@ impl LocalBookie {
         fd_cache_max: usize,
     ) -> Result<Self> {
         let root_ref = root.as_ref();
-        let mode =
-            crate::storage_mode::read_mode_cookie(root_ref)?.unwrap_or(LedgerStorageMode::Files);
+        let mode = crate::storage_mode::infer_unspecified_mode(root_ref)?;
         Self::open_with_mode(
             root_ref,
             bookie_id,
@@ -1245,7 +1253,7 @@ mod tests {
         let key = b"secret";
         let index_path = dir.path().join("ledgers/1/index.bin");
         {
-            let b = open_sync(dir.path(), "b0");
+            let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::Files);
             b.create_ledger(1, key).unwrap();
             for i in 0..20u64 {
                 b.add_entry(1, i, i as i64 - 1, Bytes::from(format!("p{i}")), key)
@@ -1259,7 +1267,7 @@ mod tests {
             assert_eq!(b.read_entry(1, 19).unwrap().payload.as_ref(), b"p19");
             assert_eq!(b.read_last_confirmed(1).unwrap(), 18);
         }
-        let b = open_sync(dir.path(), "b0");
+        let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::Files);
         assert_eq!(b.read_entry(1, 7).unwrap().payload.as_ref(), b"p7");
         let batch = b.read_entries(1, 18, 5).unwrap();
         assert_eq!(batch.len(), 2);
@@ -1471,6 +1479,20 @@ mod tests {
             after.entries_force_total > before.entries_force_total,
             "entries_force_total must increase after flush"
         );
+    }
+
+    #[test]
+    fn default_open_uses_shared_log() {
+        let dir = tempdir().unwrap();
+        let b = open_sync(dir.path(), "b0");
+        b.create_ledger(1, b"k").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("storage_mode")).unwrap(),
+            LedgerStorageMode::SharedLog.as_str()
+        );
+        assert!(dir.path().join("entrylog").exists());
+        assert!(dir.path().join("index-rocksdb").exists());
+        assert!(!dir.path().join("ledgers/1/entries.bin").exists());
     }
 
     #[test]

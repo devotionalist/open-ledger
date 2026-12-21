@@ -78,7 +78,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 ```text
 {data_dir}/
   bookie_id                      # cookie；必须与 --bookie-id 一致
-  storage_mode                   # files（默认）| shared-log
+  storage_mode                   # shared-log（默认）| files
   journal/journal-{start}.log    # 分段 WAL（BK 风格）；add 返回前 fsync
   journal/checkpoint             # ledger storage 已覆盖 [0, checkpoint)
   ledgers/{ledgerId}/meta.json
@@ -90,7 +90,7 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
   entrylog/{id}.log
 ```
 
-用 `openledgerd --ledger-storage=files|shared-log` 选择。
+用 `openledgerd --ledger-storage=shared-log|files` 选择。新目录默认 `shared-log`。省略该 flag 时沿用已有 cookie；没有 cookie 但已有 ledger 的目录保持 `files`。
 
 ## Documentation
 

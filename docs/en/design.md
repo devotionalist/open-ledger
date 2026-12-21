@@ -116,10 +116,10 @@ Directory layout:
   journal/journal-{globalStart}.log # BookKeeper-style segments (legacy journal.log → journal-0.log)
   journal/checkpoint                # u64 little-endian global offset; ledger storage covered [0, checkpoint)
   ledgers/{ledgerId}/meta.json      # master_key, fenced, explicit_lac
-  # files (default):
+  # files:
   ledgers/{ledgerId}/entries.bin    # local entry append log in order; holes allowed
   ledgers/{ledgerId}/index.bin      # OLI1: entryId → entries.bin offset (+ lac)
-  # shared-log:
+  # shared-log (default):
   index-rocksdb/                    # RocksDB: e/{ledger}/{entry} → log_id|offset|lac
   entrylog/{id}.log                 # OLSL shared append log
 ```
@@ -171,14 +171,14 @@ Bookie hot path shards in-memory ledger state and keeps a **process-wide capped 
 
 `index.bin` starts with `OLI1`, then fixed 24-byte little-endian records `entryId u64 | offset u64 | lac i64`, where `offset` is the byte offset of the matching OLE2 record in `entries.bin`. Same `entryId` may appear more than once; **last record wins** on load. If the index is missing or corrupt, open scans `entries.bin` and rebuilds it. **LocalBookie** keeps offset (+ lac) in memory after a durable add and reads by seek; it does not retain every payload in RAM. **MemoryBookie** keeps full payloads and does not use the index.
 
-**Ledger storage modes** (`openledgerd --ledger-storage`, default `files`):
+**Ledger storage modes** (`openledgerd --ledger-storage`, default `shared-log`):
 
 | Mode | Entry bytes | Durable index |
 |---|---|---|
 | `files` | Per-ledger `entries.bin` | Per-ledger `index.bin`, loaded into RAM |
 | `shared-log` | Shared `{data_dir}/entrylog/{id}.log` (roll at 256 MiB) | RocksDB `{data_dir}/index-rocksdb` |
 
-The mode is written to `{data_dir}/storage_mode` on first open. Later opens refuse a mismatched flag. Directories that already have ledgers and no cookie stay `files`. Bookie gRPC stays `ledgerId + entryId`; open-message does not change. Journal ack rules are unchanged. In `shared-log`, delete rewrites live records into a new log (compaction) so dropped ledgers do not keep occupying the shared files. Default k8s deploy keeps `files`.
+The mode is written to `{data_dir}/storage_mode` on first open. Later opens refuse a mismatched flag. When `--ledger-storage` is omitted, open keeps an existing cookie; cookie-less directories that already have ledgers stay `files`; empty / new directories use `shared-log`. An explicit `--ledger-storage=shared-log` on a cookie-less files directory is refused. Bookie gRPC stays `ledgerId + entryId`; open-message does not change. Journal ack rules are unchanged. In `shared-log`, delete rewrites live records into a new log (compaction) so dropped ledgers do not keep occupying the shared files. Default k8s deploy uses `shared-log`. A disk with a `files` cookie cannot be opened as shared-log in place.
 
 ## 6. Client
 

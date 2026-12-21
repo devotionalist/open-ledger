@@ -47,7 +47,7 @@ pub use quorum::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, create_open_ledger_allocated, read_entry_quorum, recover_ledger,
 };
-pub use storage_mode::LedgerStorageMode;
+pub use storage_mode::{infer_unspecified_mode, LedgerStorageMode};
 pub use store::{Bookie, LedgerStore};
 pub use striping::{fragment_for, write_quorum_covered, write_set};
 pub use types::{
