@@ -146,6 +146,27 @@ fn kv_from_record(rec: GetResult) -> KvRecord {
     }
 }
 
+/// True when an Oxia error means the client session is gone and must be rebuilt.
+fn session_dead(err: &Error) -> bool {
+    err.to_string().to_ascii_lowercase().contains("session")
+}
+
+/// Reconnect `OxiaClient` after session death. Retries until success.
+async fn reconnect_client(addr: &str) -> OxiaClient {
+    loop {
+        match OxiaClient::connect(addr).await {
+            Ok(c) => {
+                info!("oxia coord bridge reconnected");
+                return c;
+            }
+            Err(err) => {
+                error!(%err, "oxia coord reconnect failed");
+                compio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 fn run_bridge(
     addr: String,
     rx: Receiver<Req>,
@@ -153,7 +174,7 @@ fn run_bridge(
 ) -> Result<(), String> {
     let rt = compio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async move {
-        let client = match OxiaClient::connect(addr).await {
+        let mut client = match OxiaClient::connect(addr.clone()).await {
             Ok(c) => c,
             Err(err) => {
                 let _ = ready.send(Err(err.to_string()));
@@ -166,7 +187,11 @@ fn run_bridge(
         while let Ok(req) = rx.recv() {
             match req {
                 Req::Get { key, resp } => {
-                    let out = client.get(key).await.map(kv_from_record).map_err(map_err);
+                    let mut out = client.get(key.clone()).await.map(kv_from_record).map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = client.get(key).await.map(kv_from_record).map_err(map_err);
+                    }
                     let _ = resp.send(out);
                 }
                 Req::Put {
@@ -176,32 +201,60 @@ fn run_bridge(
                     ephemeral,
                     resp,
                 } => {
-                    let mut put = client.put(key, value);
-                    match expect {
-                        PutExpect::Any => {}
-                        PutExpect::NotExists => put = put.expected_record_not_exists(),
-                        PutExpect::Version(v) => put = put.expected_version_id(v),
+                    let put_once = |client: &OxiaClient, key: String, value: Vec<u8>| {
+                        let mut put = client.put(key, value);
+                        match expect {
+                            PutExpect::Any => {}
+                            PutExpect::NotExists => put = put.expected_record_not_exists(),
+                            PutExpect::Version(v) => put = put.expected_version_id(v),
+                        }
+                        if ephemeral {
+                            put = put.ephemeral();
+                        }
+                        put
+                    };
+                    let mut out = put_once(&client, key.clone(), value.clone())
+                        .await
+                        .map(|r| r.version.version_id)
+                        .map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = put_once(&client, key, value)
+                            .await
+                            .map(|r| r.version.version_id)
+                            .map_err(map_err);
                     }
-                    if ephemeral {
-                        put = put.ephemeral();
-                    }
-                    let out = put.await.map(|r| r.version.version_id).map_err(map_err);
                     let _ = resp.send(out);
                 }
                 Req::Delete { key, expect, resp } => {
-                    let mut del = client.delete(key);
-                    if let Some(v) = expect {
-                        del = del.expected_version_id(v);
+                    let del_once = |client: &OxiaClient, key: String| {
+                        let mut del = client.delete(key);
+                        if let Some(v) = expect {
+                            del = del.expected_version_id(v);
+                        }
+                        del
+                    };
+                    let mut out = del_once(&client, key.clone()).await.map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = del_once(&client, key).await.map_err(map_err);
                     }
-                    let out = del.await.map_err(map_err);
                     let _ = resp.send(out);
                 }
                 Req::RangeScan { min, max, resp } => {
-                    let out = client
-                        .range_scan(min, max)
+                    let mut out = client
+                        .range_scan(min.clone(), max.clone())
                         .await
                         .map(|recs| recs.into_iter().map(kv_from_record).collect())
                         .map_err(map_err);
+                    if out.as_ref().err().is_some_and(session_dead) {
+                        client = reconnect_client(&addr).await;
+                        out = client
+                            .range_scan(min, max)
+                            .await
+                            .map(|recs| recs.into_iter().map(kv_from_record).collect())
+                            .map_err(map_err);
+                    }
                     let _ = resp.send(out);
                 }
             }

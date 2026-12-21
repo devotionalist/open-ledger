@@ -103,6 +103,11 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
             .into_iter()
             .map(|b| (b.bookie_id.clone(), b))
             .collect();
+        // Empty registry is a Meta/session outage; do not retry every task this tick.
+        if by_id.is_empty() {
+            warn!("replication worker skip: bookie registry is empty");
+            return Ok(());
+        }
         // One dial per source address for the whole tick (fence + copy).
         let mut remotes: HashMap<String, RemoteBookie> = HashMap::new();
 
@@ -161,6 +166,7 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                         self.config
                             .observer
                             .task_failed(task.ledger_id, &err.to_string());
+                        let _ = crate::task::bump_retry(self.coord.as_ref(), &task);
                         continue;
                     }
                 }
@@ -195,12 +201,14 @@ impl<C: CoordStore + 'static> ReplicationWorker<C> {
                 }
                 Ok(false) => {
                     self.config.observer.task_incomplete(task.ledger_id);
+                    let _ = crate::task::bump_retry(self.coord.as_ref(), &task);
                 }
                 Err(err) => {
                     warn!(%err, ledger_id = task.ledger_id, "rereplicate failed");
                     self.config
                         .observer
                         .task_failed(task.ledger_id, &err.to_string());
+                    let _ = crate::task::bump_retry(self.coord.as_ref(), &task);
                 }
             }
         }

@@ -382,6 +382,10 @@ struct OmWireMeta {
     master_key_b64: String,
     #[serde(default)]
     meta_version: u64,
+    #[serde(default)]
+    created_at_ms: Option<u64>,
+    #[serde(default)]
+    orphan_marked: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -427,8 +431,8 @@ fn decode_om_wire_meta(bytes: &[u8]) -> Result<LedgerMeta> {
         master_key,
         meta_version: wire.meta_version,
         offload_location: None,
-        created_at_ms: None,
-        orphan_marked: None,
+        created_at_ms: wire.created_at_ms,
+        orphan_marked: wire.orphan_marked,
     })
 }
 

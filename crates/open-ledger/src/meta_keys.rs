@@ -47,6 +47,21 @@ pub fn om_wire_ledgers_prefix_end() -> &'static str {
     "/open-ledger/led/~"
 }
 
+/// OM MarkOrphan side key: `/open-ledger/orphan/{id}` (value `"1"`).
+pub fn orphan_key(ledger_id: LedgerId) -> String {
+    format!("{ROOT}/orphan/{ledger_id}")
+}
+
+/// Inclusive start of OM orphan side keys.
+pub fn orphans_prefix() -> &'static str {
+    "/open-ledger/orphan/"
+}
+
+/// Exclusive end of OM orphan side keys.
+pub fn orphans_prefix_end() -> &'static str {
+    "/open-ledger/orphan/~"
+}
+
 /// Bookie registry key (ephemeral): `/open-ledger/bookies/{id}`.
 pub fn bookie_key(bookie_id: &str) -> String {
     format!("{ROOT}/bookies/{bookie_id}")

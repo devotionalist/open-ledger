@@ -9,7 +9,8 @@ use std::time::Duration;
 use clap::Parser;
 use open_ledger_oxia::{
     bookie_state, connect_coord, Auditor, AuditorConfig, AuditorElection, BookieInfo,
-    BookieRegistry, CoordBackend, ReplicationWorker, WorkerConfig,
+    BookieRegistry, CoordBackend, OrphanReaper, ReplicationWorker, WorkerConfig,
+    DEFAULT_ORPHAN_GC_SECS,
 };
 use tracing::{info, warn};
 
@@ -103,6 +104,10 @@ struct Args {
     /// Max payload bytes copied per worker tick (`0` = unlimited).
     #[arg(long, default_value = "67108864")]
     worker_max_copy_bytes_per_tick: usize,
+
+    /// Orphan GC interval in seconds (auditor leader only).
+    #[arg(long, env = "ORPHAN_GC_SECS", default_value = "60")]
+    orphan_gc_secs: u64,
 
     /// Do not rereplicate `E=1` ledgers after a bookie loss (default on).
     ///
@@ -216,6 +221,19 @@ fn main() {
             e1_skip_underreplicated: args.e1_skip_underreplicated,
             observer,
         },
+    ))
+    .spawn();
+
+    let gc_every = if args.orphan_gc_secs == 0 {
+        DEFAULT_ORPHAN_GC_SECS
+    } else {
+        args.orphan_gc_secs
+    };
+    Arc::new(OrphanReaper::new(
+        Arc::clone(&coord),
+        election.leader_flag(),
+        Duration::from_secs(gc_every),
+        open_ledger::DEFAULT_ORPHAN_GRACE_MS,
     ))
     .spawn();
 

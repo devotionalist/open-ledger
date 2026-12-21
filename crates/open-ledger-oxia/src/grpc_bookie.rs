@@ -19,8 +19,8 @@ pub mod pb {
 
 use pb::bookie_client::BookieClient;
 use pb::{
-    CreateLedgerRequest, FenceLedgerRequest, ListEntriesRequest, ReadEntriesRequest,
-    ReadEntryRequest, RecoveryAddEntryRequest,
+    CreateLedgerRequest, DeleteLedgerRequest, FenceLedgerRequest, ListEntriesRequest,
+    ReadEntriesRequest, ReadEntryRequest, RecoveryAddEntryRequest,
 };
 
 /// Thin blocking client for the RPCs AutoRecovery needs.
@@ -144,6 +144,18 @@ impl RemoteBookie {
                 })))
         })
         .map(|_| ())
+    }
+
+    /// Drop ledger data on this bookie.
+    pub fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+        match self.call(|c| {
+            self.rt
+                .block_on(c.delete_ledger(Request::new(DeleteLedgerRequest { ledger_id })))
+        }) {
+            Ok(_) => Ok(()),
+            Err(Error::NotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Fence ledger on this bookie.

@@ -10,6 +10,7 @@ name = "openledger-autorecovery"
 path = "src/main.rs"
 
 [dependencies]
+open-ledger = { path = "../open-ledger", version = "0.1.0" }
 open-ledger-oxia = { path = "../open-ledger-oxia", version = "0.1.0" }
 axum = { workspace = true }
 clap = { workspace = true }

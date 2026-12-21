@@ -260,6 +260,7 @@ Concurrent recover: CAS, one wins and one loses. The loser seeing CLOSED adopts 
 | A hole in the middle, with later bytes present | Scan stops at the hole; CLOSED tail excludes entries after the hole |
 | Not enough bookies during recover | Metadata stays `IN_RECOVERY`; retry when bookies return |
 | Same entryId, two different payloads | Conflict; recover fails; do not close a fork as CLOSED |
+| Oxia session death (`session no longer exists`) | Bridge thread rebuilds `OxiaClient` and retries that request once |
 
 Entries confirmed to the caller were, at confirmation time, in at least Qa bookies' journals. After recover, every entry in the CLOSED tail has been recoveryAdd'ed to at least Qa replicas.
 
@@ -280,8 +281,8 @@ Isomorphic to BookKeeper; all coordination state lives in Oxia:
 |---|---|
 | Bookie registry | Each sidecar writes ephemeral `/open-ledger/bookies/{id}` JSON: `bookie_id`, `address`, `state` (`Writable`/`Readonly`), optional `disk_*_bytes`, `isolation_groups[]`. Disk watermark / `--readonly` flips state; empty isolation = all groups. |
 | Auditor election | ephemeral `/open-ledger/election/auditor`; only the leader scans for lost bookies |
-| Bookie→ledger index | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` maintained on meta create/CAS/delete; Auditor prefers this over a full `/ledgers` scan (empty index ⇒ legacy full scan) |
-| Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`; process after `lostBookieRecoveryDelay` |
+| Bookie→ledger index | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}` maintained by OM create/CAS/delete and by OL `OxiaMetaStore`. After one backfill at process start, Auditor scans the index only. An empty registry skips the tick and is not treated as every bookie dying |
+| Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`; process after `lostBookieRecoveryDelay`. On worker failure or incomplete copy, `attempts++` and `not_before` is delayed by `min(2^attempts, 60)` seconds |
 | ReplicationWorker | Grab ephemeral lock, `readEntry` from surviving ensemble members, `recoveryAdd` to the local bookie, CAS replace missing with local id. Entries already on the **local** bookie are skipped and do not consume the byte budget. |
 | OPEN tail segment | Wait for grace first, then fence, then replicate; do not change entryId / payload |
 | Backpressure | `max_tasks_per_tick` caps tasks per round; `entry_interval` throttles `recoveryAdd`; `max_copy_bytes_per_tick` caps **new** payload bytes copied per round. When the budget is exhausted, leave the task; the next tick resumes after the prefix already stored on that worker's bookie (prevents #3408-class storms). |
@@ -296,7 +297,7 @@ M0 allows callers to use `E = Qw = Qa = 1`; the API and metadata still carry E/Q
 
 Upper layers (e.g. open-message `LedgerIndex`) may fail after `Create` succeeds, leaving a ledger in OL Metadata that is **never referenced**. Orphan GC lives **in open-ledger** (not the broker):
 
-1. **Primary path:** [`mark_orphan`] → `orphanMarked=true` → after grace ([`DEFAULT_ORPHAN_GRACE_MS`], 1h) [`reap_orphans`] fences ensembles, closes meta, deletes bookie dirs, drops meta.  
+1. **Primary path:** [`mark_orphan`] → `orphanMarked=true` → after grace ([`DEFAULT_ORPHAN_GRACE_MS`], 1h) [`reap_orphans`] fences ensembles, closes meta, deletes bookie dirs, drops meta. The AutoRecovery leader runs a pass every 60s by default (`--orphan-gc-secs`) and first migrates leftover `/open-ledger/orphan/{id}` keys onto LedgerMeta. An empty registry skips the tick.  
 2. **Reconciliation path:** [`reap_orphans`] with a **complete** upper-layer reference `HashSet` (no sampling): aged ledgers absent from the snapshot may be reaped without a prior mark.  
 3. **Default:** do **not** reclaim orphans back into an Index; upper layer Creates a new ledger.  
 4. Never delete a ledger still listed in a same-generation full Index export.

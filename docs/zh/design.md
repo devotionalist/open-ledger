@@ -262,6 +262,7 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 | 中间缺 entry、更后面还有字节 | 扫描停在洞上，CLOSED 尾部不含洞后的 entry |
 | recover 时 bookie 不够 | metadata 留在 `IN_RECOVERY`，bookie 回来后可重试 |
 | 同一 entryId 两份不同 payload | 冲突，recover 失败，不把分叉收成 CLOSED |
+| Oxia session 死亡（`session no longer exists`） | 桥线程重建 `OxiaClient` 并重试该请求一次 |
 
 已向调用方确认的 entry，在确认当时至少在 Qa 个 bookie 的 journal 里。Recover 之后，CLOSED 尾部里的每条 entry 至少被 recoveryAdd 到 Qa 个副本。
 
@@ -282,8 +283,8 @@ Fence coverage：每个 write set 窗口里至少 `(Qw - Qa) + 1` 个 bookie 已
 |---|---|
 | Bookie registry | 每个 sidecar 写 ephemeral `/open-ledger/bookies/{id}`（含 `state`/`disk_usage_pct`/`isolation`）；Create 只选 Writable；读可含 Readonly |
 | Auditor election | ephemeral `/open-ledger/election/auditor`；仅 leader 扫丢 bookie |
-| Bookie→ledger 索引 | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}`，meta create/CAS/delete 维护；Auditor 优先用索引（空则回退全量 `/ledgers` 扫描） |
-| Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`；`lostBookieRecoveryDelay` 后再处理 |
+| Bookie→ledger 索引 | `/open-ledger/idx/by-bookie/{bookieId}/{ledgerId}`。OM create/CAS/delete 与 OL `OxiaMetaStore` 都维护。Auditor 进程启动后做一次回填，之后只扫索引；空 registry 跳过本轮，不当成全部 bookie 宕 |
+| Under-replicated queue | `/open-ledger/underreplicated/{ledgerId}`；`lostBookieRecoveryDelay` 后再处理。Worker 失败或未完成则 `attempts++`，`not_before` 推迟 `min(2^attempts, 60)` 秒 |
 | ReplicationWorker | 抢 ephemeral lock，从仍存活的 ensemble 成员 `readEntry`，对本机 bookie `recoveryAdd`，CAS 把 missing 换成 local id。本机 bookie **已有** 的 entry 跳过，不计入字节预算 |
 | OPEN 尾段 | 先等 grace，再 fence 再复制；不改 entryId / payload |
 | 背压 | `max_tasks_per_tick` 限制每轮任务数；`entry_interval` 节流 `recoveryAdd`；`max_copy_bytes_per_tick` 限制每轮**新写入**的 payload 字节。预算耗尽则留下 task；下一轮从该 worker 本机 bookie 已有前缀之后继续（防 #3408 类风暴） |
@@ -298,7 +299,7 @@ M0 允许调用方使用 `E = Qw = Qa = 1`，API 和 metadata 仍然携带 E/Qw/
 
 上层（如 open-message `LedgerIndex`）可能在 `Create` 成功后失败，留下 **从未被引用** 的 ledger。Orphan GC **在 open-ledger**（不在 broker）：
 
-1. **主路径：** [`mark_orphan`] → `orphanMarked=true` → grace（[`DEFAULT_ORPHAN_GRACE_MS`]，1h）后 [`reap_orphans`]：fence ensemble、关 meta、删 bookie 目录、删 meta。  
+1. **主路径：** [`mark_orphan`] → `orphanMarked=true` → grace（[`DEFAULT_ORPHAN_GRACE_MS`]，1h）后 [`reap_orphans`]：fence ensemble、关 meta、删 bookie 目录、删 meta。AutoRecovery leader 默认每 60s（`--orphan-gc-secs`）跑一轮；先把遗留 `/open-ledger/orphan/{id}` 迁到 LedgerMeta。空 registry 跳过。  
 2. **对账路径：** [`reap_orphans`] 传入 **完整** 上层引用 `HashSet`（禁止抽样）：快照中不存在且已过龄的 ledger 可不经 mark 回收。  
 3. **默认：** 不把 orphan 回收进 Index；上层重新 Create。  
 4. 同代完整 Index 导出中仍列出的 ledger 不得删除。

@@ -79,6 +79,35 @@ pub fn list_tasks(coord: &dyn CoordStore) -> Result<Vec<RereplicateTask>> {
         .collect()
 }
 
+/// Persist a failed or incomplete task with a higher attempt count and backoff.
+///
+/// Purpose: stop a 2-second retry storm when the registry is empty or a copy fails.
+///
+/// Steps:
+/// 1. Increment `attempts`.
+/// 2. Set `not_before_unix` to now plus `min(2^attempts, 60)` seconds.
+/// 3. Overwrite `/underreplicated/{ledger}`.
+pub fn bump_retry(coord: &dyn CoordStore, task: &RereplicateTask) -> Result<()> {
+    let mut next = task.clone();
+    next.attempts = next.attempts.saturating_add(1);
+    let delay = 1i64
+        .checked_shl(next.attempts.min(6))
+        .unwrap_or(60)
+        .min(60);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    next.not_before_unix = now.saturating_add(delay);
+    coord.put(
+        &keys::underreplicated_key(next.ledger_id),
+        &next.to_bytes()?,
+        PutExpect::Any,
+        false,
+    )?;
+    Ok(())
+}
+
 /// Delete a completed task.
 pub fn delete_task(coord: &dyn CoordStore, ledger_id: LedgerId) -> Result<()> {
     match coord.delete(&keys::underreplicated_key(ledger_id), None) {
@@ -105,4 +134,29 @@ pub fn try_lock(coord: &dyn CoordStore, ledger_id: LedgerId, holder: &str) -> Re
 /// Release the ephemeral lock (best-effort).
 pub fn unlock(coord: &dyn CoordStore, ledger_id: LedgerId) {
     let _ = coord.delete(&keys::underreplicated_lock_key(ledger_id), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coord::MemoryCoordStore;
+
+    #[test]
+    fn bump_retry_increments_attempts_and_delays() {
+        let coord = MemoryCoordStore::new();
+        let task = RereplicateTask {
+            ledger_id: 7,
+            missing_bookie: "b1".into(),
+            from_entry_id: 0,
+            to_entry_id: -1,
+            attempts: 0,
+            not_before_unix: 0,
+        };
+        enqueue_task(&coord, &task).unwrap();
+        bump_retry(&coord, &task).unwrap();
+        let stored = list_tasks(&coord).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].attempts, 1);
+        assert!(stored[0].not_before_unix > 0);
+    }
 }

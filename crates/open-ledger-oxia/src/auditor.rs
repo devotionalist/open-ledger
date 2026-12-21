@@ -58,6 +58,8 @@ pub struct Auditor<C: CoordStore> {
     registry: BookieRegistry<C>,
     is_leader: Arc<AtomicBool>,
     config: AuditorConfig,
+    /// Set after a successful by-bookie index backfill so later ticks skip full scans.
+    index_ready: AtomicBool,
 }
 
 impl<C: CoordStore + 'static> Auditor<C> {
@@ -69,6 +71,7 @@ impl<C: CoordStore + 'static> Auditor<C> {
             registry,
             is_leader,
             config,
+            index_ready: AtomicBool::new(false),
         }
     }
 
@@ -97,6 +100,16 @@ impl<C: CoordStore + 'static> Auditor<C> {
         match self.registry.list_alive() {
             Ok(alive) => {
                 let now: HashSet<String> = alive.into_iter().map(|b| b.bookie_id).collect();
+                // Empty registry is a Meta/session outage, not "every bookie died".
+                if now.is_empty() {
+                    warn!("auditor skip: bookie registry is empty");
+                    return;
+                }
+                if !self.index_ready.load(Ordering::SeqCst) {
+                    if let Err(err) = self.backfill_bookie_index() {
+                        warn!(%err, "bookie index backfill failed");
+                    }
+                }
                 // Edge: bookie disappeared since the last successful scan.
                 for lost in prev_alive.difference(&now) {
                     info!(bookie_id = %lost, "auditor detected lost bookie");
@@ -193,17 +206,12 @@ impl<C: CoordStore + 'static> Auditor<C> {
         Ok(())
     }
 
-    /// Prefer bookie→ledger index, then **merge** a full ledger-meta scan.
-    ///
-    /// Purpose: Index rows are maintained by native OxiaMetaStore CAS. open-message
-    /// historically wrote WireMeta under `/open-ledger/led/` without index updates;
-    /// returning only a non-empty index would miss those ledgers.
+    /// Purpose: List ledger ids whose ensemble includes `bookie_id`.
     ///
     /// Steps:
-    /// 1. Range-scan `/idx/by-bookie/{id}/` for indexed ledger ids.
-    /// 2. Scan all ledger metas (canonical + OM WireMeta) and keep those whose
-    ///    ensemble lists `bookie_id`.
-    /// 3. Sort + dedup and return the union.
+    /// 1. Range-scan `/idx/by-bookie/{id}/`.
+    /// 2. When the index is empty, fall back to one full ledger-meta scan (legacy
+    ///    rows written before OM maintained the index).
     fn ledgers_for_bookie(&self, bookie_id: &str) -> Result<Vec<u64>> {
         let prefix = keys::bookie_ledgers_prefix(bookie_id);
         let end = keys::bookie_ledgers_prefix_end(bookie_id);
@@ -213,14 +221,37 @@ impl<C: CoordStore + 'static> Auditor<C> {
             .into_iter()
             .filter_map(|rec| keys::parse_ledger_id_suffix(&rec.key, &prefix))
             .collect();
-        for meta in self.scan_ledgers()? {
-            if ledger_uses_bookie(&meta, bookie_id) {
-                ids.push(meta.ledger_id);
+        if ids.is_empty() && !self.index_ready.load(Ordering::SeqCst) {
+            for meta in self.scan_ledgers()? {
+                if ledger_uses_bookie(&meta, bookie_id) {
+                    ids.push(meta.ledger_id);
+                }
             }
         }
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
+    }
+
+    /// Write missing `idx/by-bookie` rows for every ledger meta (canonical + OM WireMeta).
+    ///
+    /// Purpose: after this one-time (per process, per successful scan) backfill,
+    /// [`Self::ledgers_for_bookie`] can stay on the index and skip a full table scan.
+    fn backfill_bookie_index(&self) -> Result<()> {
+        for meta in self.scan_ledgers()? {
+            for frag in &meta.fragments {
+                for bookie_id in &frag.ensemble {
+                    let _ = self.coord.put(
+                        &keys::bookie_ledger_key(bookie_id, meta.ledger_id),
+                        &[],
+                        crate::coord::PutExpect::Any,
+                        false,
+                    );
+                }
+            }
+        }
+        self.index_ready.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn load_ledger(&self, ledger_id: u64) -> Result<LedgerMeta> {
@@ -286,6 +317,10 @@ fn decode_om_wire_meta_bytes(value: &[u8]) -> Result<LedgerMeta> {
         master_key_b64: String,
         #[serde(default)]
         meta_version: u64,
+        #[serde(default)]
+        created_at_ms: Option<u64>,
+        #[serde(default)]
+        orphan_marked: Option<bool>,
     }
     #[derive(Deserialize)]
     struct OmWireFragment {
@@ -328,8 +363,8 @@ fn decode_om_wire_meta_bytes(value: &[u8]) -> Result<LedgerMeta> {
         master_key,
         meta_version: wire.meta_version,
         offload_location: None,
-        created_at_ms: None,
-        orphan_marked: None,
+        created_at_ms: wire.created_at_ms,
+        orphan_marked: wire.orphan_marked,
     })
 }
 
@@ -529,5 +564,33 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].missing_bookie, "b2");
         assert_eq!(tasks[0].ledger_id, 2);
+    }
+
+    #[test]
+    fn empty_registry_does_not_treat_all_bookies_dead() {
+        let coord = Arc::new(MemoryCoordStore::new());
+        let metas = OxiaMetaStore::new(Arc::clone(&coord));
+        let meta = open_ledger::LedgerMeta::new_open(
+            8,
+            Quorum { e: 3, qw: 3, qa: 2 },
+            vec!["b0".into(), "b1".into(), "b2".into()],
+            b"k",
+        )
+        .unwrap();
+        metas.create(meta).unwrap();
+
+        let auditor = Auditor::new(
+            Arc::clone(&coord),
+            Arc::new(AtomicBool::new(true)),
+            AuditorConfig {
+                lost_bookie_delay: Duration::from_secs(0),
+                scan_interval: Duration::from_millis(1),
+                ..AuditorConfig::default()
+            },
+        );
+        let mut prev = HashSet::from(["b0".into(), "b1".into(), "b2".into()]);
+        auditor.scan_once(&mut prev);
+        assert_eq!(prev.len(), 3);
+        assert!(crate::task::list_tasks(coord.as_ref()).unwrap().is_empty());
     }
 }

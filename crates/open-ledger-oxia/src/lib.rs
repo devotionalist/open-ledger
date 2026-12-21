@@ -31,6 +31,8 @@ pub mod meta_store;
 pub mod observe;
 /// [`CoordStore`] bridge to OpenKV Gateway.
 pub mod openkv_bridge;
+/// Leader-scheduled orphan ledger GC.
+pub mod orphan_reaper;
 /// [`CoordStore`] bridge to Oxia.
 pub mod oxia_bridge;
 /// Ephemeral bookie registry (alive bookies).
@@ -51,8 +53,9 @@ pub use grpc_bookie::RemoteBookie;
 pub use meta_store::OxiaMetaStore;
 pub use observe::{noop_observer, ArObserver, NoopObserver, SharedObserver};
 pub use openkv_bridge::{OpenKvCoord, OpenKvOptions};
+pub use orphan_reaper::{OrphanReaper, DEFAULT_ORPHAN_GC_SECS};
 pub use oxia_bridge::OxiaCoord;
 pub use registry::{bookie_state, BookieInfo, BookieRegistry};
 pub use rereplicate::rereplicate_task;
-pub use task::{delete_task, enqueue_task, list_tasks, try_lock, unlock, RereplicateTask};
+pub use task::{bump_retry, delete_task, enqueue_task, list_tasks, try_lock, unlock, RereplicateTask};
 pub use worker::{ReplicationWorker, WorkerConfig};
