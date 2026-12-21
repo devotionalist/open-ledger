@@ -52,13 +52,13 @@ cargo test --workspace
   ledgers/{ledgerId}/meta.json
   # --ledger-storage=files：
   ledgers/{ledgerId}/entries.bin   # 顺序追加，热路径禁止整文件重写
-  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset；LocalBookie seek 读
+  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset；LocalBookie 定位读
   # --ledger-storage=shared-log（默认）：
   index-rocksdb/
   entrylog/{id}.log
 ```
 
-`--ledger-storage` 选择布局（默认 `shared-log`，也可 `files`）。省略该 flag 时，按上面的 cookie / 旧 files / shared-log 规则打开。之后打开必须与 cookie 一致。`files` 模式下 `entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
+`--ledger-storage` 选择布局（默认 `shared-log`，也可 `files`）。省略该 flag 时，按上面的 cookie / 旧 files / shared-log 规则打开。之后打开必须与 cookie 一致。`files` 模式下 `entries.bin` + `index.bin` 的打开 FD 用进程级 LRU 缓存（锁按 ledger id 分片）。默认 `--ledger-fd-cache-max` 为 1024 个 ledger（`0` 表示打开过的都保留）。force 先 clone 缓存 FD 再释放分片锁后 `fdatasync`；读路径用定位 I/O。`shared-log` force 同样合批脏 log，并复用写 FD。启动时流式扫描每个 `entries.bin` 截断撕裂尾，不把整文件读进内存。
 
 ## 5. 本地进程与镜像
 

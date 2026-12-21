@@ -111,7 +111,7 @@ impl LedgerStorage {
         }
     }
 
-    /// Seek-read at a known location.
+    /// Positioned-read at a known location.
     pub(crate) fn read_loc(
         &self,
         ledger_id: LedgerId,
@@ -141,10 +141,7 @@ impl LedgerStorage {
                 .expect("fd cache")
                 .sync_entries_batch(paths),
             LedgerStorageMode::SharedLog => {
-                let logs = self.logs.as_ref().expect("shared logs");
-                for path in paths {
-                    logs.sync_path(path)?;
-                }
+                self.logs.as_ref().expect("shared logs").sync_paths(paths)?;
                 self.rocks.as_ref().expect("rocks").flush()
             }
         }

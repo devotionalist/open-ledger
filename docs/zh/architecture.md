@@ -36,7 +36,7 @@ AutoRecovery sidecar      Auditor（选主）+ ReplicationWorker（补到本机 
 | `journal` | OLJ1 编解码 + 分段 WAL（合批 force、ticket、rotate/GC） |
 | `entries` | ledger 文件合批 flush |
 | `flush_coalesce` | journal + entries 共用合批（delay / max / kick） |
-| `durable_io` | 底层 write + `fdatasync` 辅助 |
+| `durable_io` | write + `fdatasync` + 定位读辅助（Linux io_uring） |
 | `ledger_disk` | 每 ledger 文件（meta / entries / index / ckpt） |
 | `ledger_storage` / `storage_mode` / `rocks_index` / `shared_log` | `files` 与 `shared-log` 布局 |
 | `checkpoint` | 每 ledger apply FIFO + 全局 checkpoint 游标 |

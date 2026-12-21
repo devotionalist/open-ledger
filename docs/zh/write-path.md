@@ -46,7 +46,7 @@ flowchart TB
 
   subgraph EntriesFlusher["ol-entries-flush — 异步"]
     E1[coalesce dirty paths]
-    E2[fdatasync entries/index]
+    E2[fdatasync entries/index 或 shared logs]
     E3[disk ckpt / journal GC]
     E1 --> E2 --> E3
   end
@@ -108,7 +108,7 @@ flowchart TD
 3. **Journal flusher** — 攒批至 `--journal-batch-ms` / `--journal-batch-max`，一次 write + 耐久同步，唤醒 ticket。状态机见 [journal-force-state.md](./journal-force-state.md)。
 4. **等待池** — `JournalTicket::wait`，再 `finish_mutation`：按 ledger FIFO 的 apply + persist、`entries.mark_dirty`、非阻塞 `ckpt.advance`。逐步说明见 [finish-mutation.md](./finish-mutation.md)。
 5. **Finish** — RPC 返回 Ok；客户端计入 Qa / Confirm。
-6. **Entries flusher（异步）** — 合批 fdatasync；entries 耐久后再盘上 checkpoint / journal GC。
+6. **Entries flusher（异步）** — 合批 `fdatasync`（先 clone FD；`files` pair 或 `shared-log` 路径）；entries 耐久后再盘上 checkpoint / journal GC。
 
 ## 不变量
 

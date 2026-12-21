@@ -6,7 +6,7 @@
 //! update); load keeps the last complete record. A torn tail is truncated.
 //!
 //! `index.bin` is a BookKeeper-style **OLI1** index: `entryId → offset` (+ lac).
-//! LocalBookie reads via seek; MemoryBookie does not use the index.
+//! LocalBookie reads with positioned I/O; MemoryBookie does not use the index.
 //!
 //! After journal replay on open, `rebuild_ledgers` may rewrite `entries.bin`
 //! and `index.bin` once so files match memory. That path is recovery, not the
@@ -16,7 +16,8 @@
 //! (default 1024 ledgers; `0` = unbounded) and force with `sync_data`
 //! (`fdatasync`, Linux io_uring batch when available); parent directories are
 //! synced once per force batch. Open scans `entries.bin` without holding the
-//! whole file in RAM. Reads reuse a cached pair until it is evicted.
+//! whole file in RAM. Reads clone a cached pair and use positioned I/O so the
+//! shard lock is not held across the payload transfer.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -60,7 +61,7 @@ struct DiskMeta {
 
 /// Load every ledger directory under `root/ledgers` into a [`BookieState`].
 ///
-/// Loads index slots without payloads (LocalBookie seek reads).
+/// Loads index slots without payloads (LocalBookie positioned reads).
 pub(crate) fn load_ledgers(root: &Path) -> Result<BookieState> {
     let state = BookieState::new();
     let dir = root.join("ledgers");
@@ -312,42 +313,59 @@ impl LedgerFdCache {
         })
     }
 
-    /// Seek-read one OLE2 record, caching the FD pair (LRU) on a miss.
+    /// Positioned-read one OLE2 record, caching the FD pair (LRU) on a miss.
     pub(crate) fn read_entry_at(
         &self,
         root: &Path,
         ledger_id: LedgerId,
         offset: u64,
     ) -> Result<Entry> {
-        let mut g = self.acquire(root, ledger_id)?;
-        let fds = g.map.get_mut(&ledger_id).expect("cached ledger fds");
-        read_entry_from_file(&mut fds.entries, ledger_id, offset)
+        let file = {
+            let g = self.acquire(root, ledger_id)?;
+            g.map
+                .get(&ledger_id)
+                .expect("cached ledger fds")
+                .entries
+                .try_clone()?
+        };
+        read_entry_from_file(&file, ledger_id, offset)
     }
 
     /// `sync_data` every path's entries+index; parent dirs once per unique dir.
     ///
-    /// On Linux each ledger's entries+index pair is submitted as one io_uring
-    /// fdatasync batch when the ring is available. Evicted pairs fall back to a
-    /// fresh open + `sync_data`.
+    /// Cached FDs are cloned and shard locks dropped before the io_uring /
+    /// `fdatasync` batch. Evicted pairs open, sync, and close without recaching.
     pub(crate) fn sync_entries_batch(&self, entries_paths: &[PathBuf]) -> Result<()> {
         let mut parents = HashSet::new();
+        let mut cached = Vec::new();
         let mut fallback = Vec::new();
         for path in entries_paths {
             let ledger_id = ledger_id_from_entries_path(path)?;
             let mut g = self.shards[Self::shard_idx(ledger_id)]
                 .lock()
                 .expect("ledger fd cache");
-            if let Some(fds) = g.map.get_mut(&ledger_id) {
-                crate::durable_io::sync_data_many(&mut [&mut fds.entries, &mut fds.index])?;
+            if let Some(fds) = g.map.get(&ledger_id) {
+                cached.push(fds.entries.try_clone()?);
+                cached.push(fds.index.try_clone()?);
                 parents.insert(fds.dir.clone());
                 g.touch(ledger_id);
             } else {
                 fallback.push(path.clone());
             }
         }
+        let cached_refs: Vec<&File> = cached.iter().collect();
+        crate::durable_io::sync_data_many(&cached_refs)?;
+        let mut fallback_files = Vec::new();
         for path in &fallback {
-            sync_entries_and_index_fallback(path)?;
+            let (entries, index, dir) = open_fallback_sync_files(path)?;
+            fallback_files.push(entries);
+            if let Some(index) = index {
+                fallback_files.push(index);
+            }
+            parents.insert(dir);
         }
+        let fallback_refs: Vec<&File> = fallback_files.iter().collect();
+        crate::durable_io::sync_data_many(&fallback_refs)?;
         for dir in parents {
             File::open(&dir)?.sync_all()?;
         }
@@ -365,13 +383,12 @@ impl LedgerFdCache {
     }
 }
 
-fn read_entry_from_file(f: &mut File, ledger_id: LedgerId, offset: u64) -> Result<Entry> {
-    f.seek(SeekFrom::Start(offset))?;
+fn read_entry_from_file(f: &File, ledger_id: LedgerId, offset: u64) -> Result<Entry> {
     let mut hdr = [0u8; 20];
-    f.read_exact(&mut hdr)?;
+    crate::durable_io::read_exact_at(f, offset, &mut hdr)?;
     let (entry_id, lac, n) = decode_ole2_header(&hdr);
     let mut payload = vec![0u8; n];
-    f.read_exact(&mut payload)?;
+    crate::durable_io::read_exact_at(f, offset + 20, &mut payload)?;
     Ok(Entry::new(ledger_id, entry_id, lac, Bytes::from(payload)))
 }
 
@@ -422,27 +439,28 @@ pub(crate) fn append_entry_write(
     LedgerFdCache::with_max(DEFAULT_LEDGER_FD_CACHE_MAX).append_entry(root, ledger_id, entry)
 }
 
-fn sync_entries_and_index_fallback(entries_path: &Path) -> Result<()> {
-    {
-        let f = OpenOptions::new().write(true).open(entries_path)?;
-        f.sync_data()?;
-    }
-    if let Some(parent) = entries_path.parent() {
-        let index = parent.join("index.bin");
-        if index.exists() {
-            OpenOptions::new().write(true).open(&index)?.sync_data()?;
-        }
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+/// Open write FDs for an evicted ledger so force can `sync_data` without recaching.
+fn open_fallback_sync_files(entries_path: &Path) -> Result<(File, Option<File>, PathBuf)> {
+    let parent = entries_path
+        .parent()
+        .ok_or_else(|| Error::InvalidArgument("entries path has no parent".into()))?
+        .to_path_buf();
+    let entries = OpenOptions::new().write(true).open(entries_path)?;
+    let index_path = parent.join("index.bin");
+    let index = if index_path.exists() {
+        Some(OpenOptions::new().write(true).open(&index_path)?)
+    } else {
+        None
+    };
+    Ok((entries, index, parent))
 }
 
 /// Read one OLE2 entry at `offset` in `entries.bin`.
 #[cfg(test)]
 pub(crate) fn read_entry_at(root: &Path, ledger_id: LedgerId, offset: u64) -> Result<Entry> {
     let path = ledger_dir(root, ledger_id).join("entries.bin");
-    let mut f = OpenOptions::new().read(true).open(&path)?;
-    read_entry_from_file(&mut f, ledger_id, offset)
+    let f = OpenOptions::new().read(true).open(&path)?;
+    read_entry_from_file(&f, ledger_id, offset)
 }
 
 /// Delete `ledgers/{ledger_id}` if present.

@@ -51,13 +51,13 @@ cargo test --workspace
   ledgers/{ledgerId}/meta.json
   # --ledger-storage=files:
   ledgers/{ledgerId}/entries.bin   # sequential append; never rewrite whole file on hot path
-  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset; LocalBookie seek reads
+  ledgers/{ledgerId}/index.bin     # OLI1 entryId → offset; LocalBookie positioned reads
   # --ledger-storage=shared-log (default):
   index-rocksdb/
   entrylog/{id}.log
 ```
 
-`--ledger-storage` selects the layout (default `shared-log`, or `files`). When the flag is omitted, open follows the cookie / legacy-files / shared-log rule above. The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Open streams each `entries.bin` for a torn tail instead of reading the whole file.
+`--ledger-storage` selects the layout (default `shared-log`, or `files`). When the flag is omitted, open follows the cookie / legacy-files / shared-log rule above. The cookie must match on later opens. In `files` mode, open FDs for `entries.bin` + `index.bin` are cached with a process-wide LRU (locks sharded by ledger id). Default `--ledger-fd-cache-max` is 1024 ledgers (`0` keeps every opened pair). Force clones cached FDs and drops shard locks before `fdatasync`; reads use positioned I/O. `shared-log` force batches dirty logs the same way and reuses write FDs. Open streams each `entries.bin` for a torn tail instead of reading the whole file.
 
 ## 5. Local process and images
 

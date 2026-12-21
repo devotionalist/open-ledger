@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 
+use crate::durable_io;
 use crate::error::{Error, Result};
 use crate::rocks_index::{IndexLoc, RocksIndex};
 use crate::types::{Entry, EntryId, LedgerId};
@@ -39,10 +40,12 @@ struct SharedInner {
     active_path: PathBuf,
 }
 
-/// Append-only shared entry logs plus a small read FD cache.
+/// Append-only shared entry logs plus read / force FD caches.
 pub(crate) struct SharedEntryLog {
     inner: Mutex<SharedInner>,
     readers: Mutex<HashMap<u64, File>>,
+    /// Write FDs reused across force so each dirty log is not reopened.
+    sync_fds: Mutex<HashMap<PathBuf, File>>,
 }
 
 impl SharedEntryLog {
@@ -69,6 +72,7 @@ impl SharedEntryLog {
                 active_path,
             }),
             readers: Mutex::new(HashMap::new()),
+            sync_fds: Mutex::new(HashMap::new()),
         })
     }
 
@@ -92,10 +96,6 @@ impl SharedEntryLog {
         let offset = g.active.seek(SeekFrom::End(0))?;
         g.active
             .write_all(&encode_record(ledger_id, entry_id, lac, payload)?)?;
-        self.readers
-            .lock()
-            .expect("shared readers")
-            .remove(&g.active_id);
         Ok(SharedAppend {
             log_id: g.active_id,
             offset,
@@ -103,7 +103,7 @@ impl SharedEntryLog {
         })
     }
 
-    /// Seek-read one record and check ledger/entry ids.
+    /// Positioned-read one record and check ledger/entry ids.
     pub(crate) fn read(
         &self,
         ledger_id: LedgerId,
@@ -111,16 +111,8 @@ impl SharedEntryLog {
         log_id: u64,
         offset: u64,
     ) -> Result<Entry> {
-        let dir = {
-            let g = self.inner.lock().expect("shared log");
-            g.dir.clone()
-        };
-        let mut readers = self.readers.lock().expect("shared readers");
-        if let std::collections::hash_map::Entry::Vacant(e) = readers.entry(log_id) {
-            e.insert(File::open(log_path(&dir, log_id))?);
-        }
-        let f = readers.get_mut(&log_id).expect("shared log fd");
-        let entry = read_record(f, offset)?;
+        let f = self.reader_clone(log_id)?;
+        let entry = read_record(&f, offset)?;
         if entry.ledger_id != ledger_id || entry.entry_id != entry_id {
             return Err(Error::Codec(format!(
                 "shared log {log_id}@{offset} has ledger {} entry {}, expected {ledger_id}/{entry_id}",
@@ -130,16 +122,50 @@ impl SharedEntryLog {
         Ok(entry)
     }
 
-    /// `sync_data` one dirty log path (and the parent dir).
-    pub(crate) fn sync_path(&self, path: &Path) -> Result<()> {
-        {
-            let f = OpenOptions::new().write(true).open(path)?;
-            f.sync_data()?;
+    /// `fdatasync` dirty shared-log paths in one batch, then the parent dir once.
+    pub(crate) fn sync_paths(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
         }
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
+        let mut parent: Option<PathBuf> = None;
+        let files: Vec<File> = {
+            let mut cache = self.sync_fds.lock().expect("shared sync fds");
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                if parent.is_none() {
+                    parent = path.parent().map(Path::to_path_buf);
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(path.clone()) {
+                    e.insert(OpenOptions::new().write(true).open(path)?);
+                }
+                out.push(cache.get(path).expect("shared sync fd").try_clone()?);
+            }
+            out
+        };
+        let refs: Vec<&File> = files.iter().collect();
+        durable_io::sync_data_many(&refs)?;
+        if let Some(dir) = parent {
+            File::open(&dir)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Clone a cached read FD so the mutex is not held across I/O.
+    fn reader_clone(&self, log_id: u64) -> Result<File> {
+        let dir = {
+            let g = self.inner.lock().expect("shared log");
+            g.dir.clone()
+        };
+        self.reader_clone_in(&dir, log_id)
+    }
+
+    /// Same as [`Self::reader_clone`] when `inner` is already held (compaction).
+    fn reader_clone_in(&self, dir: &Path, log_id: u64) -> Result<File> {
+        let mut readers = self.readers.lock().expect("shared readers");
+        if let std::collections::hash_map::Entry::Vacant(e) = readers.entry(log_id) {
+            e.insert(File::open(log_path(dir, log_id))?);
+        }
+        Ok(readers.get(&log_id).expect("shared log fd").try_clone()?)
     }
 
     /// Rewrite every live index row into a new log and drop the old files.
@@ -155,6 +181,7 @@ impl SharedEntryLog {
             g.active_path = new_path;
             g.active = open_rw(&g.active_path)?;
             self.readers.lock().expect("shared readers").clear();
+            self.sync_fds.lock().expect("shared sync fds").clear();
             for id in old_ids {
                 if id != new_id {
                     let _ = fs::remove_file(log_path(&g.dir, id));
@@ -168,14 +195,8 @@ impl SharedEntryLog {
         let mut out = open_rw(&new_path)?;
         let mut rewritten = Vec::with_capacity(rows.len());
         for (ledger_id, entry_id, loc) in rows {
-            let entry = {
-                let mut readers = self.readers.lock().expect("shared readers");
-                if let std::collections::hash_map::Entry::Vacant(e) = readers.entry(loc.log_id) {
-                    e.insert(File::open(log_path(&g.dir, loc.log_id))?);
-                }
-                let f = readers.get_mut(&loc.log_id).expect("shared log fd");
-                read_record(f, loc.offset)?
-            };
+            let f = self.reader_clone_in(&g.dir, loc.log_id)?;
+            let entry = read_record(&f, loc.offset)?;
             let offset = out.seek(SeekFrom::End(0))?;
             out.write_all(&encode_record(
                 ledger_id,
@@ -201,6 +222,7 @@ impl SharedEntryLog {
         g.active_path = new_path;
         g.active = open_rw(&g.active_path)?;
         self.readers.lock().expect("shared readers").clear();
+        self.sync_fds.lock().expect("shared sync fds").clear();
         for id in old_ids {
             if id != new_id {
                 let _ = fs::remove_file(log_path(&g.dir, id));
@@ -275,16 +297,15 @@ fn encode_record(
     Ok(buf)
 }
 
-fn read_record(f: &mut File, offset: u64) -> Result<Entry> {
-    f.seek(SeekFrom::Start(offset))?;
+fn read_record(f: &File, offset: u64) -> Result<Entry> {
     let mut hdr = [0u8; HDR_LEN];
-    f.read_exact(&mut hdr)?;
+    durable_io::read_exact_at(f, offset, &mut hdr)?;
     let ledger_id = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
     let entry_id = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
     let lac = i64::from_le_bytes(hdr[16..24].try_into().unwrap());
     let n = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
     let mut payload = vec![0u8; n];
-    f.read_exact(&mut payload)?;
+    durable_io::read_exact_at(f, offset + HDR_LEN as u64, &mut payload)?;
     Ok(Entry::new(ledger_id, entry_id, lac, Bytes::from(payload)))
 }
 

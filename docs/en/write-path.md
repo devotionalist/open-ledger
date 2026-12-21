@@ -46,7 +46,7 @@ flowchart TB
 
   subgraph EntriesFlusher["ol-entries-flush — async"]
     E1[coalesce dirty paths]
-    E2[fdatasync entries/index]
+    E2[fdatasync entries/index or shared logs]
     E3[disk ckpt / journal GC]
     E1 --> E2 --> E3
   end
@@ -113,7 +113,7 @@ Remember:
 3. **Journal flusher** — coalesce up to `--journal-batch-ms` / `--journal-batch-max`, one write + durable sync, wake tickets. State machine: [journal-force-state.md](./journal-force-state.md).
 4. **Wait pool** — `JournalTicket::wait`. For AddEntry, Finish immediately then `finish_mutation` in the background; for create/fence/LAC/delete, `finish_mutation` then Finish. Step detail: [finish-mutation.md](./finish-mutation.md).
 5. **Finish** — RPC returns Ok (journal durable for AddEntry); the client counts toward Qa / Confirm.
-6. **Entries flusher (async)** — batch fdatasync; disk checkpoint / journal GC after entries are durable.
+6. **Entries flusher (async)** — batch `fdatasync` (cloned FDs; `files` pairs or `shared-log` paths); disk checkpoint / journal GC after entries are durable.
 
 ## Invariants
 
