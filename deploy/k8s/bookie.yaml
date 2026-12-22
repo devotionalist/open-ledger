@@ -36,7 +36,7 @@ metadata:
     app: bookie
 spec:
   serviceName: bookie
-  replicas: 4
+  replicas: 5
   podManagementPolicy: Parallel
   selector:
     matchLabels:
