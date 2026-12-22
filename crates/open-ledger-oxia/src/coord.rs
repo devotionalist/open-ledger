@@ -163,8 +163,15 @@ impl CoordStore for MemoryCoordStore {
         max_exclusive: &str,
     ) -> open_ledger::Result<Vec<KvRecord>> {
         let g = self.inner.lock().expect("coord");
-        Ok(g.map
-            .range(min_inclusive.to_string()..max_exclusive.to_string())
+        let iter: Box<dyn Iterator<Item = _>> = if max_exclusive.is_empty() {
+            Box::new(g.map.range(min_inclusive.to_string()..))
+        } else {
+            Box::new(
+                g.map
+                    .range(min_inclusive.to_string()..max_exclusive.to_string()),
+            )
+        };
+        Ok(iter
             .map(|(k, (v, ver, _))| KvRecord {
                 key: k.clone(),
                 value: v.clone(),

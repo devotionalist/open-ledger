@@ -1494,6 +1494,7 @@ dependencies = [
  "bytes",
  "clap",
  "compio",
+ "futures",
  "open-ledger",
  "oxia-client",
  "prost 0.14.6",

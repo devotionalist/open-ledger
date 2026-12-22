@@ -149,8 +149,9 @@ impl RemoteBookie {
     /// Drop ledger data on this bookie.
     pub fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
         match self.call(|c| {
-            self.rt
-                .block_on(c.delete_ledger(Request::new(DeleteLedgerRequest { ledger_id })))
+            let mut req = Request::new(DeleteLedgerRequest { ledger_id });
+            req.set_timeout(Duration::from_secs(10));
+            self.rt.block_on(c.delete_ledger(req))
         }) {
             Ok(_) => Ok(()),
             Err(Error::NotFound(_)) => Ok(()),
@@ -162,11 +163,12 @@ impl RemoteBookie {
     pub fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         self.call(|c| {
-            self.rt
-                .block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
-                    ledger_id,
-                    master_key: master_key.clone(),
-                })))
+            let mut req = Request::new(FenceLedgerRequest {
+                ledger_id,
+                master_key: master_key.clone(),
+            });
+            req.set_timeout(Duration::from_secs(10));
+            self.rt.block_on(c.fence_ledger(req))
         })
         .map(|_| ())
     }

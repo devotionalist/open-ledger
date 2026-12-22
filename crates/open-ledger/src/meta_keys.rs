@@ -29,24 +29,6 @@ pub fn ledgers_prefix_end() -> &'static str {
     "/open-ledger/ledgers/~"
 }
 
-/// Legacy open-message WireMeta key: `/open-ledger/led/{id}`.
-///
-/// Brokers historically wrote flat WireMeta JSON here; AutoRecovery must still
-/// discover and CAS those rows until producers write [`ledger_key`] only.
-pub fn om_wire_ledger_key(ledger_id: LedgerId) -> String {
-    format!("{ROOT}/led/{ledger_id}")
-}
-
-/// Inclusive start of the legacy OM WireMeta ledger range.
-pub fn om_wire_ledgers_prefix() -> &'static str {
-    "/open-ledger/led/"
-}
-
-/// Exclusive end of the legacy OM WireMeta ledger range.
-pub fn om_wire_ledgers_prefix_end() -> &'static str {
-    "/open-ledger/led/~"
-}
-
 /// OM MarkOrphan side key: `/open-ledger/orphan/{id}` (value `"1"`).
 pub fn orphan_key(ledger_id: LedgerId) -> String {
     format!("{ROOT}/orphan/{ledger_id}")
@@ -153,7 +135,12 @@ pub fn index_set_for_key(key: &str) -> Option<&'static str> {
 }
 
 /// OpenKV index Set for a CoordStore range `[min, max)`.
+///
+/// Empty `max_exclusive` means an unbounded prefix scan (same as Oxia).
 pub fn index_set_for_range(min_inclusive: &str, max_exclusive: &str) -> Option<&'static str> {
+    if max_exclusive.is_empty() {
+        return index_set_for_prefix(min_inclusive);
+    }
     if min_inclusive == ledgers_prefix() && max_exclusive == ledgers_prefix_end() {
         Some(index_ledgers())
     } else if min_inclusive == bookies_prefix() && max_exclusive == bookies_prefix_end() {
@@ -161,6 +148,19 @@ pub fn index_set_for_range(min_inclusive: &str, max_exclusive: &str) -> Option<&
     } else if min_inclusive == underreplicated_prefix()
         && max_exclusive == underreplicated_prefix_end()
     {
+        Some(index_underreplicated())
+    } else {
+        None
+    }
+}
+
+/// OpenKV index Set for an unbounded prefix scan starting at `prefix`.
+pub fn index_set_for_prefix(prefix: &str) -> Option<&'static str> {
+    if prefix == ledgers_prefix() {
+        Some(index_ledgers())
+    } else if prefix == bookies_prefix() {
+        Some(index_bookies())
+    } else if prefix == underreplicated_prefix() {
         Some(index_underreplicated())
     } else {
         None

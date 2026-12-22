@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use open_ledger::keys;
 use open_ledger::{
-    reap_orphans, Bookie, Entry, EntryId, Error, LedgerId, LedgerMetaStore, Result,
+    reap_orphans_report, Bookie, Entry, EntryId, Error, LedgerId, LedgerMetaStore, Result,
     DEFAULT_ORPHAN_GRACE_MS,
 };
 use tracing::{info, warn};
@@ -38,7 +38,9 @@ impl Bookie for RemoteBookieAdapter {
         _payload: Bytes,
         _master_key: &[u8],
     ) -> Result<()> {
-        Err(Error::InvalidArgument("orphan GC does not add entries".into()))
+        Err(Error::InvalidArgument(
+            "orphan GC does not add entries".into(),
+        ))
     }
 
     fn recovery_add_entry(
@@ -147,6 +149,7 @@ impl<C: CoordStore + 'static> OrphanReaper<C> {
             warn!("orphan GC skip: bookie registry is empty");
             return Ok(Vec::new());
         }
+        info!("orphan GC tick start");
         let metas = OxiaMetaStore::new(Arc::clone(&self.coord));
         self.migrate_side_marks(&metas)?;
         let mut owned: HashMap<String, RemoteBookieAdapter> = HashMap::new();
@@ -165,22 +168,27 @@ impl<C: CoordStore + 'static> OrphanReaper<C> {
             .iter()
             .map(|(id, b)| (id.clone(), b as &dyn Bookie))
             .collect();
-        let reaped = reap_orphans(&metas, &refs, self.grace_ms, None)?;
-        if !reaped.is_empty() {
-            info!(n = reaped.len(), "orphan GC reaped ledgers");
-        }
-        for id in &reaped {
+        let listed = metas.list_ledger_ids()?.len();
+        let report = reap_orphans_report(&metas, &refs, self.grace_ms, None)?;
+        info!(
+            listed,
+            reaped = report.reaped.len(),
+            skipped = report.skipped,
+            "orphan GC tick"
+        );
+        for id in &report.reaped {
             let _ = self.coord.delete(&keys::orphan_key(*id), None);
         }
-        Ok(reaped)
+        Ok(report.reaped)
     }
 
     /// Copy OM `orphan/{id}` marks onto LedgerMeta so [`reap_orphans`] can see them.
     fn migrate_side_marks(&self, metas: &OxiaMetaStore<Arc<C>>) -> Result<()> {
-        let recs = self
-            .coord
-            .range_scan(keys::orphans_prefix(), keys::orphans_prefix_end())?;
+        let recs = self.coord.range_scan(keys::orphans_prefix(), "")?;
         for rec in recs {
+            if !rec.key.starts_with(keys::orphans_prefix()) {
+                continue;
+            }
             let Some(id_str) = rec.key.strip_prefix(keys::orphans_prefix()) else {
                 continue;
             };

@@ -366,9 +366,13 @@ async fn do_range(
         .into_inner()
         .members;
     let mut out = Vec::new();
+    let unbounded = max.is_empty();
     for raw in members {
         let key = String::from_utf8_lossy(&raw).into_owned();
-        if key.as_str() < min || key.as_str() >= max {
+        if key.as_str() < min || (!unbounded && key.as_str() >= max) {
+            continue;
+        }
+        if unbounded && !key.starts_with(min) {
             continue;
         }
         match do_get(kv, &key).await {

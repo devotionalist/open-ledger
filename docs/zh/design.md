@@ -64,7 +64,7 @@ LedgerMeta {
 
 **ledgerId 发号（本仓权威）**：Client 调 [`LedgerMetaStore::allocate_ledger_id`]（`/open-ledger/seq/ledger_id` 单调序列）再写 `LedgerMeta` OPEN——优先 [`create_open_ledger_allocated`]。`OxiaMetaStore` 每次协调 CAS 预留 32 个 id，吸收创建风暴。上游 Broker（如 open-message）**不得**另发冲突号。Create 写 `createdAtMs`；`MarkOrphan` 置 `orphanMarked`。
 
-`MemoryMetaStore` 是测试用的进程内 CAS。生产环境用 Oxia（`OxiaMetaStore`）：`LedgerMeta.meta_version` ↔ Oxia `version_id`。键布局见 `open_ledger::keys`（`/open-ledger/ledgers/...`、bookie registry、underreplicated、election、`/open-ledger/idx/by-bookie/{bookie}/{ledger}`）。
+`MemoryMetaStore` 是测试用的进程内 CAS。生产环境用 Oxia（`OxiaMetaStore`）：`LedgerMeta.meta_version` ↔ Oxia `version_id`。键布局见 `open_ledger::keys`（`/open-ledger/ledgers/{id}`、bookie registry、underreplicated、election、`/open-ledger/idx/by-bookie/{bookie}/{ledger}`）。
 
 ### 3.2 Bookie 本地
 
@@ -299,7 +299,7 @@ M0 允许调用方使用 `E = Qw = Qa = 1`，API 和 metadata 仍然携带 E/Qw/
 
 上层（如 open-message `LedgerIndex`）可能在 `Create` 成功后失败，留下 **从未被引用** 的 ledger。Orphan GC **在 open-ledger**（不在 broker）：
 
-1. **主路径：** [`mark_orphan`] → `orphanMarked=true` → grace（[`DEFAULT_ORPHAN_GRACE_MS`]，1h）后 [`reap_orphans`]：fence ensemble、关 meta、删 bookie 目录、删 meta。AutoRecovery leader 默认每 60s（`--orphan-gc-secs`）跑一轮；先把遗留 `/open-ledger/orphan/{id}` 迁到 LedgerMeta。空 registry 跳过。  
+1. **主路径：** [`mark_orphan`] → `orphanMarked=true` → grace（[`DEFAULT_ORPHAN_GRACE_MS`]，1h）后 [`reap_orphans`]：fence ensemble、关 meta、删 bookie 目录、删 meta。AutoRecovery leader 默认每 60s（`--orphan-gc-secs`）跑一轮；先把遗留 `/open-ledger/orphan/{id}` 迁到 LedgerMeta。空 registry 跳过。列举 `ledgers/` / `orphan/` 使用无上界 prefix scan + 前缀过滤，并用 stream 收集，避免 Oxia client 30s 整批超时。每轮打 `orphan GC tick`（listed / reaped / skipped）。单本 get/reap 失败跳过该 id，不堵整轮。
 2. **对账路径：** [`reap_orphans`] 传入 **完整** 上层引用 `HashSet`（禁止抽样）：快照中不存在且已过龄的 ledger 可不经 mark 回收。  
 3. **默认：** 不把 orphan 回收进 Index；上层重新 Create。  
 4. 同代完整 Index 导出中仍列出的 ledger 不得删除。

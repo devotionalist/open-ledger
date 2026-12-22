@@ -233,7 +233,7 @@ impl<C: CoordStore + 'static> Auditor<C> {
         Ok(ids)
     }
 
-    /// Write missing `idx/by-bookie` rows for every ledger meta (canonical + OM WireMeta).
+    /// Write missing `idx/by-bookie` rows for every ledger meta.
     ///
     /// Purpose: after this one-time (per process, per successful scan) backfill,
     /// [`Self::ledgers_for_bookie`] can stay on the index and skip a full table scan.
@@ -255,13 +255,7 @@ impl<C: CoordStore + 'static> Auditor<C> {
     }
 
     fn load_ledger(&self, ledger_id: u64) -> Result<LedgerMeta> {
-        let rec = match self.coord.get(&keys::ledger_key(ledger_id)) {
-            Ok(rec) => rec,
-            Err(open_ledger::Error::NotFound(_)) => {
-                self.coord.get(&keys::om_wire_ledger_key(ledger_id))?
-            }
-            Err(err) => return Err(err),
-        };
+        let rec = self.coord.get(&keys::ledger_key(ledger_id))?;
         let mut meta = decode_ledger_meta(&rec.value)?;
         meta.ledger_id = ledger_id;
         apply_meta_version(&mut meta, rec.version_id);
@@ -270,21 +264,17 @@ impl<C: CoordStore + 'static> Auditor<C> {
 
     fn scan_ledgers(&self) -> Result<Vec<LedgerMeta>> {
         let mut out = Vec::new();
-        for (prefix, end) in [
-            (keys::ledgers_prefix(), keys::ledgers_prefix_end()),
-            (
-                keys::om_wire_ledgers_prefix(),
-                keys::om_wire_ledgers_prefix_end(),
-            ),
-        ] {
-            for rec in self.coord.range_scan(prefix, end)? {
-                match decode_ledger_meta(&rec.value) {
-                    Ok(mut meta) => {
-                        apply_meta_version(&mut meta, rec.version_id);
-                        out.push(meta);
-                    }
-                    Err(err) => warn!(%err, key = %rec.key, "skip bad ledger meta"),
+        let prefix = keys::ledgers_prefix();
+        for rec in self.coord.range_scan(prefix, "")? {
+            if !rec.key.starts_with(prefix) {
+                continue;
+            }
+            match decode_ledger_meta(&rec.value) {
+                Ok(mut meta) => {
+                    apply_meta_version(&mut meta, rec.version_id);
+                    out.push(meta);
                 }
+                Err(err) => warn!(%err, key = %rec.key, "skip bad ledger meta"),
             }
         }
         Ok(out)

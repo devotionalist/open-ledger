@@ -62,7 +62,7 @@ LedgerMeta {
 The first fragment's `firstEntryId` is 0. Changing the ensemble only appends a fragment; `firstEntryId` must be greater than the previous segment's, and historical fragments are not modified.
 
 **ledgerId allocation (authoritative in this repo):** Client calls [`LedgerMetaStore::allocate_ledger_id`] (monotonic sequence at `/open-ledger/seq/ledger_id`) then writes `LedgerMeta` OPEN — prefer [`create_open_ledger_allocated`]. `OxiaMetaStore` reserves ids in batches of 32 per coordination CAS to absorb create storms. Upstream brokers (e.g. open-message) **must not** mint conflicting ids. Create sets `createdAtMs`; `MarkOrphan` sets `orphanMarked`.
-`MemoryMetaStore` is an in-process CAS for tests. Production uses Oxia (`OxiaMetaStore`): `LedgerMeta.meta_version` ↔ Oxia's `version_id`. Key layout is in `open_ledger::keys` (`/open-ledger/ledgers/...`, bookie registry, underreplicated, election, `/open-ledger/idx/by-bookie/{bookie}/{ledger}`).
+`MemoryMetaStore` is an in-process CAS for tests. Production uses Oxia (`OxiaMetaStore`): `LedgerMeta.meta_version` ↔ Oxia's `version_id`. Key layout is in `open_ledger::keys` (`/open-ledger/ledgers/{id}`, bookie registry, underreplicated, election, `/open-ledger/idx/by-bookie/{bookie}/{ledger}`).
 
 ### 3.2 Bookie-local
 
@@ -297,7 +297,7 @@ M0 allows callers to use `E = Qw = Qa = 1`; the API and metadata still carry E/Q
 
 Upper layers (e.g. open-message `LedgerIndex`) may fail after `Create` succeeds, leaving a ledger in OL Metadata that is **never referenced**. Orphan GC lives **in open-ledger** (not the broker):
 
-1. **Primary path:** [`mark_orphan`] → `orphanMarked=true` → after grace ([`DEFAULT_ORPHAN_GRACE_MS`], 1h) [`reap_orphans`] fences ensembles, closes meta, deletes bookie dirs, drops meta. The AutoRecovery leader runs a pass every 60s by default (`--orphan-gc-secs`) and first migrates leftover `/open-ledger/orphan/{id}` keys onto LedgerMeta. An empty registry skips the tick.  
+1. **Primary path:** [`mark_orphan`] → `orphanMarked=true` → after grace ([`DEFAULT_ORPHAN_GRACE_MS`], 1h) [`reap_orphans`] fences ensembles, closes meta, deletes bookie dirs, drops meta. The AutoRecovery leader runs a pass every 60s by default (`--orphan-gc-secs`) and first migrates leftover `/open-ledger/orphan/{id}` keys onto LedgerMeta. An empty registry skips the tick. Listing `ledgers/` / `orphan/` uses an unbounded prefix scan plus prefix filter, and collects via stream so the Oxia client 30s bulk timeout cannot drop the pass. Each tick logs `orphan GC tick` (`listed` / `reaped` / `skipped`). A single get/reap failure skips that id and does not stall the tick.
 2. **Reconciliation path:** [`reap_orphans`] with a **complete** upper-layer reference `HashSet` (no sampling): aged ledgers absent from the snapshot may be reaped without a prior mark.  
 3. **Default:** do **not** reclaim orphans back into an Index; upper layer Creates a new ledger.  
 4. Never delete a ledger still listed in a same-generation full Index export.

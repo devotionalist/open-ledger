@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::Duration;
 
+use futures::TryStreamExt;
 use open_ledger::Error;
 use oxia::{GetResult, OxiaClient, OxiaError};
 use tracing::{error, info};
@@ -146,6 +147,33 @@ fn kv_from_record(rec: GetResult) -> KvRecord {
     }
 }
 
+/// Collect a range scan without the 30s `.await` collect timeout.
+///
+/// Purpose: orphan GC and auditor listing must read every `/open-ledger/ledgers/` row.
+/// `.await` on `range_scan` is bounded by the client request timeout and fails the
+/// whole tick once the cluster holds tens of thousands of LedgerMeta records.
+///
+/// Steps:
+/// 1. Open an incremental `range_scan` stream (`max` empty = unbounded).
+/// 2. Pull records until the stream ends.
+/// 3. Map Oxia errors through [`map_err`].
+async fn collect_range_scan(
+    client: &OxiaClient,
+    min: String,
+    max: String,
+) -> open_ledger::Result<Vec<KvRecord>> {
+    let mut stream = client
+        .range_scan(min, max)
+        .stream()
+        .await
+        .map_err(map_err)?;
+    let mut out = Vec::new();
+    while let Some(rec) = stream.try_next().await.map_err(map_err)? {
+        out.push(kv_from_record(rec));
+    }
+    Ok(out)
+}
+
 /// True when an Oxia error means the client session is gone and must be rebuilt.
 fn session_dead(err: &Error) -> bool {
     err.to_string().to_ascii_lowercase().contains("session")
@@ -187,7 +215,11 @@ fn run_bridge(
         while let Ok(req) = rx.recv() {
             match req {
                 Req::Get { key, resp } => {
-                    let mut out = client.get(key.clone()).await.map(kv_from_record).map_err(map_err);
+                    let mut out = client
+                        .get(key.clone())
+                        .await
+                        .map(kv_from_record)
+                        .map_err(map_err);
                     if out.as_ref().err().is_some_and(session_dead) {
                         client = reconnect_client(&addr).await;
                         out = client.get(key).await.map(kv_from_record).map_err(map_err);
@@ -242,18 +274,10 @@ fn run_bridge(
                     let _ = resp.send(out);
                 }
                 Req::RangeScan { min, max, resp } => {
-                    let mut out = client
-                        .range_scan(min.clone(), max.clone())
-                        .await
-                        .map(|recs| recs.into_iter().map(kv_from_record).collect())
-                        .map_err(map_err);
+                    let mut out = collect_range_scan(&client, min.clone(), max.clone()).await;
                     if out.as_ref().err().is_some_and(session_dead) {
                         client = reconnect_client(&addr).await;
-                        out = client
-                            .range_scan(min, max)
-                            .await
-                            .map(|recs| recs.into_iter().map(kv_from_record).collect())
-                            .map_err(map_err);
+                        out = collect_range_scan(&client, min, max).await;
                     }
                     let _ = resp.send(out);
                 }

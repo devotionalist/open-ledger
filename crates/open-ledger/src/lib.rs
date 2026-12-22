@@ -43,7 +43,9 @@ pub use ledger_disk::DEFAULT_LEDGER_FD_CACHE_MAX;
 pub use ledger_meta::{unix_now_ms, LedgerMeta, LedgerMetaStore, MemoryMetaStore};
 pub use local_bookie::{AdminSnapshot, LedgerSummary, LocalBookie};
 pub use memory_bookie::MemoryBookie;
-pub use orphan_gc::{mark_orphan, reap_orphans, DEFAULT_ORPHAN_GRACE_MS};
+pub use orphan_gc::{
+    mark_orphan, reap_orphans, reap_orphans_report, ReapReport, DEFAULT_ORPHAN_GRACE_MS,
+};
 pub use quorum::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, create_open_ledger_allocated, read_entry_quorum, recover_ledger,
