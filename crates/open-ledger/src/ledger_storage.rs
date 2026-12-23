@@ -164,6 +164,25 @@ impl LedgerStorage {
         Ok(())
     }
 
+    /// Reload remaining shared-log entry locations from RocksDB into `state`.
+    ///
+    /// Purpose: [`SharedEntryLog::compact`] rewrites live records into a new log
+    /// and deletes the old files. In-memory slots still hold the pre-compact
+    /// `(log_id, offset)` until this reload; reads would otherwise seek deleted
+    /// files (`ENOENT`) while LAC / last-entry stay visible.
+    ///
+    /// Steps:
+    /// 1. No-op unless storage mode is shared-log.
+    /// 2. [`Self::reload_rocks_slots`] for every ledger still in `state`.
+    ///
+    /// Failure: RocksDB list or ledger meta load errors propagate.
+    pub(crate) fn reload_shared_slots(&self, state: &BookieState) -> Result<()> {
+        if self.mode != LedgerStorageMode::SharedLog {
+            return Ok(());
+        }
+        self.reload_rocks_slots(state)
+    }
+
     /// After journal replay, rewrite ledger storage so it matches memory.
     pub(crate) fn rebuild_after_replay(&self, state: &BookieState) -> Result<()> {
         match self.mode {

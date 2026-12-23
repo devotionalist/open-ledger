@@ -717,6 +717,8 @@ impl LocalBookie {
             }
             Rec::Delete { ledger_id } => {
                 self.storage.delete_ledger(*ledger_id)?;
+                // Compact rewrites remaining ledgers onto a new entrylog; refresh slots.
+                self.storage.reload_shared_slots(&self.state)?;
                 Ok(None)
             }
         }
@@ -1514,6 +1516,9 @@ mod tests {
             assert!(dir.path().join("index-rocksdb").exists());
             assert!(dir.path().join("entrylog").exists());
             b.delete_ledger(2).unwrap();
+            // Compact after delete must not leave live slots pointing at removed logs.
+            assert_eq!(b.read_entry(1, 3).unwrap().payload.as_ref(), b"a3");
+            assert_eq!(b.last_entry_id(1).unwrap(), 7);
             b.flush().unwrap();
         }
         let b = open_sync_mode(dir.path(), "b0", LedgerStorageMode::SharedLog);

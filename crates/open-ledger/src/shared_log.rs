@@ -168,6 +168,14 @@ impl SharedEntryLog {
     }
 
     /// Rewrite every live index row into a new log and drop the old files.
+    ///
+    /// Steps:
+    /// 1. Append every RocksDB row to `active_id+1`.
+    /// 2. [`RocksIndex::replace_all`] with the new `(log_id, offset)` pairs and flush.
+    /// 3. Delete previous log files.
+    ///
+    /// Callers must reload in-memory entry slots from RocksDB after this returns;
+    /// live slots otherwise still name deleted files.
     pub(crate) fn compact(&self, index: &RocksIndex) -> Result<()> {
         let mut g = self.inner.lock().expect("shared log");
         let rows = index.list_all()?;
