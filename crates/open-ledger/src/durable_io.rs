@@ -54,7 +54,7 @@ const URING_ENTRIES: u32 = 256;
 #[cfg(target_os = "linux")]
 thread_local! {
     /// Per-thread ring: journal flusher, entries flusher, and read workers never share one lock.
-    static URING: RefCell<Option<IoUring>> = RefCell::new(None);
+    static URING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
 }
 
 /// Force `O_DIRECT` / aligned writes on for subsequent data-file opens.
