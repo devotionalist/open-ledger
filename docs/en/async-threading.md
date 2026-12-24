@@ -51,4 +51,4 @@ Do not perform further synchronous RPCs or sleep inside a completion callback.
 | Client async / reactor `OnDone` | Go `BookieAsync` callbacks |
 | Sync stub (edge only) | `Bookie` / `SyncBookie` |
 
-Java / TypeScript clients remain in-process `Bookie` until a gRPC stub lands; then prefer async stubs / `StreamObserver` with the same receive-vs-work split.
+Supported external clients are Go / Rust. In-process tests may use this repo’s `Bookie`.

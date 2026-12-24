@@ -1,5 +1,7 @@
 # open-ledger
 
+[![ci](https://github.com/devotionalist/open-ledger/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-ledger/actions/workflows/ci.yml?query=branch%3Amain)
+
 > Language: [中文](./README-zh.md) | **English**
 
 Rust **primary store** for [open-message](../open-message): BookKeeper-style ledgers with **Journal (WAL) + ledger storage**.

@@ -4,6 +4,8 @@
 
 Design semantics are defined by [design.md](./design.md). Docs live under `docs/en/` (default) and `docs/zh/` (Chinese mirror).
 
+Product-wide development, test, and release rules (including this repo, OM, and the client libraries: versions and the compatibility matrix) live in open-message [42-dev-test-release.md](https://github.com/devotionalist/open-message/blob/main/docs/en/develop/design/42-dev-test-release.md). This file only constrains in-repo implementation and test layers.
+
 ## 1. Boundaries
 
 | In scope | Out of scope for this repo |
@@ -32,6 +34,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Default-branch CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`, clippy `-D warnings`, and `cargo test --workspace`.
 
 - Public APIs keep `#![deny(missing_docs)]`. Comments/docs are English; see `.cursor/rules/standard-comments.mdc`.
 - `OpenOptions::create(true)` must set `.truncate(false)` explicitly (or document intentional truncate).

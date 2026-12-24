@@ -57,5 +57,7 @@ pub use orphan_reaper::{OrphanReaper, DEFAULT_ORPHAN_GC_SECS};
 pub use oxia_bridge::OxiaCoord;
 pub use registry::{bookie_state, BookieInfo, BookieRegistry};
 pub use rereplicate::rereplicate_task;
-pub use task::{bump_retry, delete_task, enqueue_task, list_tasks, try_lock, unlock, RereplicateTask};
+pub use task::{
+    bump_retry, delete_task, enqueue_task, list_tasks, try_lock, unlock, RereplicateTask,
+};
 pub use worker::{ReplicationWorker, WorkerConfig};

@@ -1,11 +1,13 @@
 # open-ledger
 
+[![ci](https://github.com/devotionalist/open-ledger/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-ledger/actions/workflows/ci.yml?query=branch%3Amain)
+
 > Language: **中文** | [English](./README.md)
 
 BookKeeper 风格的 **ledger 主存**：Journal（WAL）+ ledger storage。只认 `ledgerId + entryId`，不做 topic / 订阅 / cursor。
 
 ```text
-Client（Go / Rust / Java / TS / 本仓库 client 模块）
+Client（Go / Rust / 本仓库 client 模块）
         │  add / fence / read / recoveryAdd
         ▼
 Bookie（openledgerd）     本机 entry、fenced、explicit LAC
@@ -57,8 +59,6 @@ cargo run -p openledgerd -- --data-dir /tmp/ol-data --bookie-id bookie-0 --ready
 |---|---|
 | Go | [open-ledger-client-go](https://github.com/devotionalist/open-ledger-client-go) |
 | Rust | [open-ledger-client-rust](https://github.com/devotionalist/open-ledger-client-rust) |
-| Java | [open-ledger-client-java](https://github.com/devotionalist/open-ledger-client-java) |
-| TypeScript | [open-ledger-client-ts](https://github.com/devotionalist/open-ledger-client-ts) |
 
 ## Capabilities
 

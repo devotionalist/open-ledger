@@ -90,10 +90,7 @@ pub fn list_tasks(coord: &dyn CoordStore) -> Result<Vec<RereplicateTask>> {
 pub fn bump_retry(coord: &dyn CoordStore, task: &RereplicateTask) -> Result<()> {
     let mut next = task.clone();
     next.attempts = next.attempts.saturating_add(1);
-    let delay = 1i64
-        .checked_shl(next.attempts.min(6))
-        .unwrap_or(60)
-        .min(60);
+    let delay = 1i64.checked_shl(next.attempts.min(6)).unwrap_or(60).min(60);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

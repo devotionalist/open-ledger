@@ -5,6 +5,8 @@
 
 设计语义以 [design.md](./design.md) 为准。文档默认英文在 `docs/en/`，中文镜像在 `docs/zh/`。
 
+产品级开发、测试与发布（含本仓与 OM、各客户端的版本和兼容矩阵）以 open-message [42-dev-test-release.md](https://github.com/devotionalist/open-message/blob/main/docs/zh/develop/design/42-dev-test-release.md) 为准。本文件只约束本仓实现与测试分层。
+
 ## 1. 边界
 
 | 可以改 | 不要改进本仓库 |
@@ -33,6 +35,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+默认分支 CI（`.github/workflows/ci.yml`）跑 `cargo fmt --all -- --check`、clippy `-D warnings` 与 `cargo test --workspace`。
 
 - 公共 API 保持 `#![deny(missing_docs)]`。注释/文档用英文；规范见 `.cursor/rules/standard-comments.mdc`。
 - `OpenOptions::create(true)` 必须显式 `.truncate(false)`（或真要截断时写明）。

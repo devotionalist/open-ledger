@@ -51,4 +51,4 @@ openledgerd BookieService (tonic async_trait)
 | Client async / reactor `OnDone` | Go `BookieAsync` 回调 |
 | Sync stub（仅边缘） | `Bookie` / `SyncBookie` |
 
-Java / TypeScript 在接入 gRPC stub 前仍用进程内 `Bookie`；接入后优先 async stub / `StreamObserver`，同样区分接收与工作路径。
+支持的外部客户端是 Go / Rust。进程内测试可用本仓库 `Bookie`。

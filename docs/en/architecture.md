@@ -51,7 +51,7 @@ A single bookie does not know the ensemble. When `E > Qw`, local entry ids have 
 | `crates/openledgerd` | Bookie process: local directory + **Callback** gRPC `:3181` (write/read WorkPools; journal wait off-pool) |
 | Threading | [async-threading.md](./async-threading.md) — receive → prepare → ticket wait → finish |
 | `crates/openledger-autorecovery` | AutoRecovery sidecar colocated with the bookie |
-| External clients | [open-ledger-client-go](https://github.com/devotionalist/open-ledger-client-go), [rust](https://github.com/devotionalist/open-ledger-client-rust), [java](https://github.com/devotionalist/open-ledger-client-java), [ts](https://github.com/devotionalist/open-ledger-client-ts) — same quorum / recover / PipelineWriter semantics |
+| External clients | [open-ledger-client-go](https://github.com/devotionalist/open-ledger-client-go), [rust](https://github.com/devotionalist/open-ledger-client-rust) — same quorum / recover / PipelineWriter semantics |
 
 ## Reading guide
 
