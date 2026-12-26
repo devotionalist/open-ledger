@@ -81,6 +81,57 @@ pub struct AdminSnapshot {
     pub fd_cache_ledgers: usize,
 }
 
+/// Whether journal replay may skip `rec` because the ledger is already gone.
+///
+/// Purpose: Delete removes `ledgers/{id}` before the checkpoint file catches up.
+/// Restart loads only directories that still exist, then replays the journal
+/// suffix. An Add or explicit LAC for that id would otherwise fail `NotFound`
+/// even though a later Delete in the same suffix retires the ledger.
+///
+/// Steps:
+/// 1. Only [`Rec::Add`] and [`Rec::ExplicitLac`] require the ledger to exist.
+/// 2. If the ledger is still in `state`, do not skip.
+/// 3. Scan later suffix records for the same ledger id.
+/// 4. A later [`Rec::Create`] means this Add is not covered by Delete — do not skip.
+/// 5. A later [`Rec::Delete`] means the missing dir is the already-applied delete — skip.
+/// 6. No later Delete — do not skip; [`BookieState::apply`] still returns `NotFound`.
+///
+/// Inputs: current replay `state`, the candidate `rec`, the full journal
+/// `records`, this record's `idx`, and the on-disk `checkpoint`.
+///
+/// Returns `true` only when skipping is safe. Live Add/LAC on a missing ledger
+/// still fails; this helper is for open-time replay only.
+fn replay_record_superseded_by_delete(
+    state: &BookieState,
+    rec: &Rec,
+    records: &[(u64, Rec)],
+    idx: usize,
+    checkpoint: u64,
+) -> bool {
+    match rec {
+        Rec::Add { ledger_id, .. } | Rec::ExplicitLac { ledger_id, .. } => {
+            if state.contains(*ledger_id) {
+                return false;
+            }
+            for (off, later) in records.iter().skip(idx + 1) {
+                if *off < checkpoint {
+                    continue;
+                }
+                if later.ledger_id() != *ledger_id {
+                    continue;
+                }
+                match later {
+                    Rec::Create { .. } => return false,
+                    Rec::Delete { .. } => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Single-node bookie with durable OLJ1 journal and group commit.
 pub struct LocalBookie {
     root: PathBuf,
@@ -215,8 +266,13 @@ impl LocalBookie {
             )));
         }
         let mut replayed = false;
-        for (off, rec) in &records {
+        for (idx, (off, rec)) in records.iter().enumerate() {
             if *off < checkpoint {
+                continue;
+            }
+            // Delete may already have removed the dir while checkpoint lagged.
+            if replay_record_superseded_by_delete(&state, rec, &records, idx, checkpoint) {
+                replayed = true;
                 continue;
             }
             state.apply(rec.clone())?;
@@ -1083,6 +1139,72 @@ mod tests {
         .unwrap();
         let b = open_sync(dir.path(), id);
         assert!(matches!(b.read_entries(3, 0, 1), Err(Error::NotFound(3))));
+    }
+
+    /// Delete already removed the ledger dir, but the checkpoint file still sits
+    /// before later Adds. Reopen must skip those Adds and keep the Delete.
+    #[test]
+    fn reopen_after_delete_with_stale_checkpoint() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let key = b"k";
+        let ckpt_path = dir.path().join("journal").join("checkpoint");
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(1, key).unwrap();
+            b.create_ledger(2, key).unwrap();
+            b.add_entry(1, 0, -1, Bytes::from_static(b"a0"), key)
+                .unwrap();
+            b.add_entry(2, 0, -1, Bytes::from_static(b"b0"), key)
+                .unwrap();
+            b.flush().unwrap();
+        }
+        let stale = fs::read(&ckpt_path).unwrap();
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.add_entry(1, 1, 0, Bytes::from_static(b"a1"), key)
+                .unwrap();
+            b.set_explicit_lac(1, 1, key).unwrap();
+            b.delete_ledger(1).unwrap();
+            b.flush().unwrap();
+        }
+        assert!(!dir.path().join("ledgers").join("1").exists());
+        fs::write(&ckpt_path, &stale).unwrap();
+
+        let b = open_sync(dir.path(), id);
+        assert!(matches!(b.read_entries(1, 0, 1), Err(Error::NotFound(1))));
+        assert_eq!(b.read_entry(2, 0).unwrap().payload.as_ref(), b"b0");
+    }
+
+    /// A missing ledger dir with no later Delete in the replay suffix is corruption.
+    #[test]
+    fn reopen_missing_ledger_without_delete_still_fails() {
+        let dir = tempdir().unwrap();
+        let id = "b0".to_string();
+        let key = b"k";
+        let ckpt_path = dir.path().join("journal").join("checkpoint");
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.create_ledger(4, key).unwrap();
+            b.add_entry(4, 0, -1, Bytes::from_static(b"x"), key)
+                .unwrap();
+            b.flush().unwrap();
+        }
+        let stale = fs::read(&ckpt_path).unwrap();
+        {
+            let b = open_sync(dir.path(), id.clone());
+            b.add_entry(4, 1, 0, Bytes::from_static(b"y"), key).unwrap();
+            b.flush().unwrap();
+        }
+        fs::remove_dir_all(dir.path().join("ledgers").join("4")).unwrap();
+        fs::write(&ckpt_path, &stale).unwrap();
+
+        let (j, e) = sync_batches();
+        match LocalBookie::open_with_batch(dir.path(), id, j, e) {
+            Err(Error::NotFound(4)) => {}
+            Err(err) => panic!("expected NotFound(4), got {err}"),
+            Ok(_) => panic!("expected NotFound(4) for a missing ledger with no Delete"),
+        }
     }
 
     #[test]

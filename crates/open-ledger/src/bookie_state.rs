@@ -208,6 +208,11 @@ impl BookieState {
         self.lock_shard(ledger_id).get(&ledger_id).cloned()
     }
 
+    /// Whether `ledger_id` is present in memory.
+    pub(crate) fn contains(&self, ledger_id: LedgerId) -> bool {
+        self.lock_shard(ledger_id).contains_key(&ledger_id)
+    }
+
     /// Visit every ledger (shards locked in index order to avoid deadlock).
     pub(crate) fn for_each(&self, mut f: impl FnMut(LedgerId, &LedgerMem)) {
         for shard in self.shards.iter() {

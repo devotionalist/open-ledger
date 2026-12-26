@@ -155,7 +155,7 @@ prepare（内存校验）
   （或 flush / 轮转驱动的 GC 追赶，追赶前会先 force entries）时才重写 checkpoint 文件
 ```
 
-Ack 在 journal force 覆盖本条后即可返回；journal 是 WAL。entries/index 异步追赶，因此 add 延迟是一次 group fsync 而非两次。盘上 checkpoint（以及 journal 段 GC）不得越过 entries/index 尚未 force 的记录——否则 GC 后崩溃可能丢掉只存在于 journal 中的数据。若在 journal fsync 之后、checkpoint 文件尚未追上时崩溃，重启从**盘上** checkpoint 回放（可能更长一段后缀）；add / fence / delete 的回放是幂等的。打开时回放若需要，允许 **一次性** 重写 `entries.bin` 与 `index.bin`：仅有 offset 的 slot **流式拷贝** 原文件中的 OLE2 字节（不必整库 hydrate）；热路径禁止整 ledger 重写。
+Ack 在 journal force 覆盖本条后即可返回；journal 是 WAL。entries/index 异步追赶，因此 add 延迟是一次 group fsync 而非两次。盘上 checkpoint（以及 journal 段 GC）不得越过 entries/index 尚未 force 的记录——否则 GC 后崩溃可能丢掉只存在于 journal 中的数据。若在 journal fsync 之后、checkpoint 文件尚未追上时崩溃，重启从**盘上** checkpoint 回放（可能更长一段后缀）；add / fence / delete 的回放是幂等的。Delete 会先删掉 `ledgers/{id}`，盘上 checkpoint 仍可能停在该 Delete 之前：打开时只装还在的目录，若后缀里同一 ledger 在下一次 Create 之前还有 Delete，则跳过该 ledger 上缺失目录的 Add / explicit LAC。目录缺失且后缀里没有对应 Delete 时，打开仍失败。打开时回放若需要，允许 **一次性** 重写 `entries.bin` 与 `index.bin`：仅有 offset 的 slot **流式拷贝** 原文件中的 OLE2 字节（不必整库 hydrate）；热路径禁止整 ledger 重写。
 
 **Journal 轮转 + GC（BookKeeper 风格）：** 当活动段达到 `JournalBatch::max_segment_bytes`（默认 **64 MiB**；`0` 关闭）时，bookie 滚动新的 `journal-{globalTip}.log`。段 GC **只看盘上 checkpoint**（不用超前于文件的内存游标）。末端偏移 `<=` 该值的已密封段会被删除。只丢已完全 checkpoint 的字节——它们已在 `ledgers/`。配置：`openledgerd --journal-max-segment-bytes`。
 
