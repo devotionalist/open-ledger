@@ -166,10 +166,9 @@ impl LedgerStorage {
 
     /// Reload remaining shared-log entry locations from RocksDB into `state`.
     ///
-    /// Purpose: [`SharedEntryLog::compact`] rewrites live records into a new log
-    /// and deletes the old files. In-memory slots still hold the pre-compact
-    /// `(log_id, offset)` until this reload; reads would otherwise seek deleted
-    /// files (`ENOENT`) while LAC / last-entry stay visible.
+    /// Purpose: [`SharedEntryLog::compact`] rewrites live records into a new log.
+    /// In-memory slots still hold the pre-compact `(log_id, offset)` until this
+    /// reload. Old files stay on disk until [`Self::drop_obsolete_shared_logs`].
     ///
     /// Steps:
     /// 1. No-op unless storage mode is shared-log.
@@ -183,6 +182,24 @@ impl LedgerStorage {
         self.reload_rocks_slots(state)
     }
 
+    /// Unlink pre-compact entrylog files after remaining slots name the new log.
+    ///
+    /// Purpose: keep old files readable until [`Self::reload_shared_slots`]
+    /// finishes so concurrent ReadEntry does not `ENOENT`.
+    ///
+    /// Steps:
+    /// 1. No-op unless storage mode is shared-log.
+    /// 2. [`SharedEntryLog::drop_obsolete_logs`].
+    pub(crate) fn drop_obsolete_shared_logs(&self) -> Result<()> {
+        if self.mode != LedgerStorageMode::SharedLog {
+            return Ok(());
+        }
+        self.logs
+            .as_ref()
+            .expect("shared logs")
+            .drop_obsolete_logs()
+    }
+
     /// After journal replay, rewrite ledger storage so it matches memory.
     pub(crate) fn rebuild_after_replay(&self, state: &BookieState) -> Result<()> {
         match self.mode {
@@ -193,6 +210,7 @@ impl LedgerStorage {
             LedgerStorageMode::SharedLog => {
                 self.rebuild_shared(state)?;
                 self.reload_rocks_slots(state)?;
+                self.drop_obsolete_shared_logs()?;
             }
         }
         Ok(())

@@ -3,7 +3,7 @@
 //! Many ledgers append to `{data_dir}/entrylog/{id}.log`. Each file starts with
 //! `OLSL`, then records `ledgerId u64 | entryId u64 | lac i64 | len u32 | payload`.
 //! A torn tail is truncated on open. Compaction rewrites live records into a new
-//! log and deletes the old files.
+//! log; callers reload in-memory slots and then drop the old files.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -122,15 +122,29 @@ impl SharedEntryLog {
     }
 
     /// `fdatasync` dirty shared-log paths in one batch, then the parent dir once.
+    ///
+    /// Purpose: group-commit entry durability after Add. Compact may unlink a
+    /// previously dirtied log after rewriting those bytes into the active file.
+    ///
+    /// Steps:
+    /// 1. Resolve each dirty path; if it is gone, substitute every remaining log.
+    /// 2. `fdatasync` the unique files, then `sync_all` the entrylog directory.
+    ///
+    /// Missing paths after compact are not an error: the rewritten active log
+    /// holds the same records.
     pub(crate) fn sync_paths(&self, paths: &[PathBuf]) -> Result<()> {
         if paths.is_empty() {
+            return Ok(());
+        }
+        let resolved = self.resolve_sync_paths(paths)?;
+        if resolved.is_empty() {
             return Ok(());
         }
         let mut parent: Option<PathBuf> = None;
         let files: Vec<File> = {
             let mut cache = self.sync_fds.lock().expect("shared sync fds");
-            let mut out = Vec::with_capacity(paths.len());
-            for path in paths {
+            let mut out = Vec::with_capacity(resolved.len());
+            for path in &resolved {
                 if parent.is_none() {
                     parent = path.parent().map(Path::to_path_buf);
                 }
@@ -147,6 +161,37 @@ impl SharedEntryLog {
             File::open(&dir)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Map dirtied paths onto files that still exist after compact.
+    ///
+    /// Steps: keep existing paths; when any path is missing, add every current
+    /// entrylog so rewritten records are forced even if the old name is gone.
+    fn resolve_sync_paths(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut missing = false;
+        let mut out = Vec::new();
+        for path in paths {
+            if path.exists() {
+                if !out.iter().any(|p| p == path) {
+                    out.push(path.clone());
+                }
+            } else {
+                missing = true;
+            }
+        }
+        if missing {
+            let dir = {
+                let g = self.inner.lock().expect("shared log");
+                g.dir.clone()
+            };
+            for id in list_log_ids(&dir)? {
+                let path = log_path(&dir, id);
+                if !out.iter().any(|p| p == &path) {
+                    out.push(path);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Clone a cached read FD so the mutex is not held across I/O.
@@ -167,15 +212,16 @@ impl SharedEntryLog {
         Ok(readers.get(&log_id).expect("shared log fd").try_clone()?)
     }
 
-    /// Rewrite every live index row into a new log and drop the old files.
+    /// Rewrite every live index row into a new log.
     ///
     /// Steps:
     /// 1. Append every RocksDB row to `active_id+1`.
     /// 2. [`RocksIndex::replace_all`] with the new `(log_id, offset)` pairs and flush.
-    /// 3. Delete previous log files.
+    /// 3. Switch the active writer to the new log. Previous files stay on disk.
     ///
-    /// Callers must reload in-memory entry slots from RocksDB after this returns;
-    /// live slots otherwise still name deleted files.
+    /// Callers must reload in-memory entry slots from RocksDB, then call
+    /// [`Self::drop_obsolete_logs`]. Live slots still name the old files until
+    /// that reload; deleting first makes reads `ENOENT`.
     pub(crate) fn compact(&self, index: &RocksIndex) -> Result<()> {
         let mut g = self.inner.lock().expect("shared log");
         let rows = index.list_all()?;
@@ -183,18 +229,9 @@ impl SharedEntryLog {
         if rows.is_empty() {
             create_log(&g.dir, new_id)?;
             let new_path = log_path(&g.dir, new_id);
-            let old_ids = list_log_ids(&g.dir)?;
             g.active_id = new_id;
             g.active_path = new_path;
             g.active = open_rw(&g.active_path)?;
-            self.readers.lock().expect("shared readers").clear();
-            self.sync_fds.lock().expect("shared sync fds").clear();
-            for id in old_ids {
-                if id != new_id {
-                    let _ = fs::remove_file(log_path(&g.dir, id));
-                }
-            }
-            File::open(&g.dir)?.sync_all()?;
             return Ok(());
         }
         create_log(&g.dir, new_id)?;
@@ -219,18 +256,33 @@ impl SharedEntryLog {
         out.sync_all()?;
         index.replace_all(&rewritten)?;
         index.flush()?;
-        let old_ids = list_log_ids(&g.dir)?;
         g.active_id = new_id;
         g.active_path = new_path;
         g.active = open_rw(&g.active_path)?;
+        Ok(())
+    }
+
+    /// Delete every entrylog except the active file after slots have been reloaded.
+    ///
+    /// Steps:
+    /// 1. Clear cached read / sync FDs so later opens do not keep unlinked files.
+    /// 2. Unlink every `{id}.log` whose id is not [`SharedInner::active_id`].
+    /// 3. `sync_all` the entrylog directory.
+    ///
+    /// Call only after [`Self::compact`] and the in-memory slot reload.
+    pub(crate) fn drop_obsolete_logs(&self) -> Result<()> {
+        let g = self.inner.lock().expect("shared log");
+        let keep = g.active_id;
+        let dir = g.dir.clone();
+        drop(g);
         self.readers.lock().expect("shared readers").clear();
         self.sync_fds.lock().expect("shared sync fds").clear();
-        for id in old_ids {
-            if id != new_id {
-                let _ = fs::remove_file(log_path(&g.dir, id));
+        for id in list_log_ids(&dir)? {
+            if id != keep {
+                let _ = fs::remove_file(log_path(&dir, id));
             }
         }
-        File::open(&g.dir)?.sync_all()?;
+        File::open(&dir)?.sync_all()?;
         Ok(())
     }
 }

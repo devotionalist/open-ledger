@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 
@@ -91,6 +91,13 @@ pub struct LocalBookie {
     entries: GroupEntries,
     /// Per-ledger files or shared logs + RocksDB index.
     storage: Arc<LedgerStorage>,
+    /// Shared-log compact vs Add persist (`append` + slot update).
+    compact_mu: Mutex<()>,
+    /// Reads vs unlink of pre-compact logs.
+    ///
+    /// Reads take shared. After compact rewrite and slot reload, drop takes
+    /// exclusive so in-flight seeks finish on the old files.
+    storage_rw: RwLock<()>,
     /// Per-ledger FIFO apply + persist (parallel across ledgers).
     ledger_apply: LedgerApplyGate,
     /// Serialize checkpoint after data durability, in journal-offset order.
@@ -248,6 +255,8 @@ impl LocalBookie {
             journal,
             entries,
             storage,
+            compact_mu: Mutex::new(()),
+            storage_rw: RwLock::new(()),
             ledger_apply: LedgerApplyGate::new(),
             ckpt,
             hydrate_total: AtomicU64::new(0),
@@ -492,7 +501,11 @@ impl LocalBookie {
     }
 
     /// Read one entry (seek via index offset when payload is not in RAM).
+    ///
+    /// Holds the shared storage lock from slot lookup through the seek so compact
+    /// cannot reload slots and unlink the old log between those two steps.
     pub fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+        let _gate = self.storage_rw.read().expect("storage rw");
         let fetch = self.state.with_ledger(ledger_id, |led| -> Result<_> {
             let slot = led.entries.get(&entry_id).ok_or(Error::NoSuchEntry {
                 ledger_id,
@@ -515,12 +528,16 @@ impl LocalBookie {
     }
 
     /// Entries with `entry_id >= from`, gaps skipped, at most `max`.
+    ///
+    /// Holds the shared storage lock across slot lookup and seeks so compact
+    /// cannot unlink old logs while this window is in flight.
     pub fn read_entries(
         &self,
         ledger_id: LedgerId,
         from_entry_id: EntryId,
         max: usize,
     ) -> Result<Vec<Entry>> {
+        let _gate = self.storage_rw.read().expect("storage rw");
         // Collect under the shard lock; seek outside so disk I/O does not hold it.
         let fetches: Vec<(EntryId, EntryFetch)> =
             self.state.with_ledger(ledger_id, |led| -> Result<_> {
@@ -707,6 +724,9 @@ impl LocalBookie {
                 lac,
                 ..
             } => {
+                // Serialize with compact so the slot cannot record a pre-rewrite location.
+                let _compact = self.compact_mu.lock().expect("compact mu");
+                let _gate = self.storage_rw.read().expect("storage rw");
                 // Rec already carries the durable payload applied to memory.
                 let entry = Entry::new(*ledger_id, *entry_id, *lac, payload.clone());
                 let loc = self.storage.append_entry(*ledger_id, &entry)?;
@@ -716,23 +736,32 @@ impl LocalBookie {
                 Ok(Some(loc.path))
             }
             Rec::Delete { ledger_id } => {
+                // Rewrite while old files stay readable, then reload slots and unlink.
+                let _compact = self.compact_mu.lock().expect("compact mu");
                 self.storage.delete_ledger(*ledger_id)?;
+                let _gate = self.storage_rw.write().expect("storage rw");
                 // Compact rewrites remaining ledgers onto a new entrylog; refresh slots.
                 self.storage.reload_shared_slots(&self.state)?;
+                self.storage.drop_obsolete_shared_logs()?;
                 Ok(None)
             }
         }
     }
 
     /// Ensure conflict-check payload is in RAM; disk I/O runs outside the shard lock.
+    ///
+    /// Holds the shared storage lock from location lookup through the seek so
+    /// compact cannot unlink the old log under this hydrate.
     fn hydrate_for_prepare(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<()> {
         if let Some(p) = self.recall_payload(ledger_id, entry_id) {
             let _ = self.state.install_payload(ledger_id, entry_id, p);
         }
+        let _gate = self.storage_rw.read().expect("storage rw");
         let Some((log_id, offset)) = self.state.hydrate_loc(ledger_id, entry_id)? else {
             return Ok(());
         };
         let entry = self.storage.read_loc(ledger_id, entry_id, log_id, offset)?;
+        drop(_gate);
         self.state
             .install_payload(ledger_id, entry_id, entry.payload)?;
         self.hydrate_total.fetch_add(1, Ordering::Relaxed);
@@ -1525,6 +1554,40 @@ mod tests {
         assert_eq!(b.read_entry(1, 3).unwrap().payload.as_ref(), b"a3");
         assert!(matches!(b.read_entries(2, 0, 1), Err(Error::NotFound(2))));
         assert_eq!(b.last_entry_id(1).unwrap(), 7);
+    }
+
+    #[test]
+    fn shared_log_read_survives_concurrent_delete_compact() {
+        let dir = tempdir().unwrap();
+        let key = b"k";
+        let b = Arc::new(open_sync_mode(
+            dir.path(),
+            "b0",
+            LedgerStorageMode::SharedLog,
+        ));
+        b.create_ledger(1, key).unwrap();
+        b.create_ledger(2, key).unwrap();
+        for i in 0..32u64 {
+            b.add_entry(1, i, i as i64 - 1, Bytes::from(format!("a{i}")), key)
+                .unwrap();
+            b.add_entry(2, i, i as i64 - 1, Bytes::from(format!("b{i}")), key)
+                .unwrap();
+        }
+        let reader = Arc::clone(&b);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = Arc::clone(&stop);
+        let t = thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                for i in 0..32u64 {
+                    let got = reader.read_entry(1, i).expect("surviving ledger readable");
+                    assert_eq!(got.payload.as_ref(), format!("a{i}").as_bytes());
+                }
+            }
+        });
+        b.delete_ledger(2).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert_eq!(b.read_entry(1, 31).unwrap().payload.as_ref(), b"a31");
     }
 
     #[test]

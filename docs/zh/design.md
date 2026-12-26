@@ -180,7 +180,7 @@ Bookie 热路径对内存 ledger 状态按 ledger **分片**，并用**进程级
 | `files` | 每 ledger 一份 `entries.bin` | 每 ledger 一份 `index.bin`，加载进 RAM |
 | `shared-log` | 共享 `{data_dir}/entrylog/{id}.log`（256 MiB 滚动） | RocksDB `{data_dir}/index-rocksdb` |
 
-首次打开写入 `{data_dir}/storage_mode`。之后打开若 flag 不一致则拒绝。省略 `--ledger-storage` 时：已有 cookie 则沿用 cookie；没有 cookie 但已有 ledger 的目录保持 `files`；空目录 / 新目录用 `shared-log`。对没有 cookie 的 files 目录显式 `--ledger-storage=shared-log` 会拒绝。Bookie gRPC 仍是 `ledgerId + entryId`，open-message 不用改。Journal ack 规则不变。`shared-log` 下 delete 会把仍存活的记录重写进新 log（compaction），避免已删 ledger 继续占共享文件。K8s 默认用 `shared-log`。已有 `files` cookie 的盘不能原地改成共享模式。
+首次打开写入 `{data_dir}/storage_mode`。之后打开若 flag 不一致则拒绝。省略 `--ledger-storage` 时：已有 cookie 则沿用 cookie；没有 cookie 但已有 ledger 的目录保持 `files`；空目录 / 新目录用 `shared-log`。对没有 cookie 的 files 目录显式 `--ledger-storage=shared-log` 会拒绝。Bookie gRPC 仍是 `ledgerId + entryId`，open-message 不用改。Journal ack 规则不变。`shared-log` 下 delete 会把仍存活的记录重写进新 log（compaction），避免已删 ledger 继续占共享文件。改写期间旧 log 仍保留；同一进程重载剩余内存槽之后才删旧文件，否则并发读会 `ENOENT`。K8s 默认用 `shared-log`。已有 `files` cookie 的盘不能原地改成共享模式。
 
 ## 6. Client
 
